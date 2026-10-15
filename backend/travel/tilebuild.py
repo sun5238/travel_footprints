@@ -24,10 +24,11 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+from typing import Callable
 
 from .config import resolve_data_root
 from .tilemanifest import upsert_region
-from .tileserver import read_header
+from .tileserver import enforce_temp_cap, read_header, record_temp_use
 
 # tilemaker 随包配置（仿 OpenMapTiles schema，仓库自带，随本模块分发）。
 _PROFILES_DIR = Path(__file__).resolve().parent / "tile_profiles"
@@ -40,6 +41,9 @@ HIGH_MAXZOOM = 16
 LOW_MAXZOOM = 10
 # 大 bbox（> 该跨度°）高档默认回落 14（省体积），除非显式 --maxzoom
 BIG_BBOX_SPAN = 1.0
+
+# 切片进度回调：(message, fraction 0–1) -> None
+Progress = Callable[[str, float], None]
 
 
 # ---------- 网格（0.5° 全局格；与前端 gridCellsOf 语义对齐） ----------
@@ -236,6 +240,45 @@ def _make_low_manifest_entry(root: Path, out: Path, pbf: Path, profile: str, max
         "eff_maxzoom": maxzoom,
     }
     upsert_region(root, entry)
+
+
+def slice_low_and_high(
+    root: Path,
+    pbf: Path,
+    cells: list[str],
+    profile: str = "cycling",
+    progress: Progress | None = None,
+) -> tuple[Path, Path]:
+    """确保两档底图就绪：低档省全域 z0–10（缺则切、登记 manifest）+ 高档给定格 z11–16。
+
+    切片核心的**唯一实现**——``/api/tiles/ensure`` 后台任务与 ``/api/pbf/download`` 共用；
+    ``region_acquirers._ensure_vector_tiles`` 亦转调本函数（消除重复）。返回 ``(low_path, temp_dir)``。
+
+    ``progress(msg, frac)`` 为可选回调（0–1，仅覆盖切片阶段）。
+    """
+    root = Path(root)
+    province = _province_from_pbf(pbf)
+    low = root / "regions" / f"{province}_low.pmtiles"
+    if not low.exists():
+        if progress:
+            progress("切省低档（z0–10）…", 0.4)
+        slice_pbf(pbf, low, profile=profile, bbox=None, maxzoom=LOW_MAXZOOM)
+        _make_low_manifest_entry(root, low, pbf, profile, LOW_MAXZOOM)
+
+    temp_dir = root / "tmp" / "tiles_hi"
+    n = len(cells)
+    for i, cell in enumerate(cells):
+        target = temp_dir / f"{cell}.pmtiles"
+        if target.exists():
+            record_temp_use(cell)
+            continue
+        if progress:
+            progress(f"切 {cell}（z11–16）…", 0.5 + 0.5 * i / max(1, n))
+        s, w, nt, e = cell_bounds(cell)
+        slice_pbf(pbf, target, profile=profile, bbox=(w, s, e, nt), maxzoom=HIGH_MAXZOOM)
+        record_temp_use(cell)
+    enforce_temp_cap(root, keep_cells=set(cells))
+    return low, temp_dir
 
 
 def main(argv: list[str] | None = None) -> None:

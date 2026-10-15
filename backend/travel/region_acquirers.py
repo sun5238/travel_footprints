@@ -15,8 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from . import pbfstore
 from . import tilebuild as tb
-from . import tileserver as ts
 from .routing import save_pack
 from .tilebuild import cells_of_bbox, grid_cell  # 供调用方/测试沿用「取数侧」入口
 
@@ -115,35 +115,17 @@ def _ensure_vector_tiles(
 ) -> tuple[Path | None, str | None]:
     """确保该区域的**矢量底图**就绪（本地 PBF 在则切；异常吞掉，返回 (path, err)）。
 
-    - 低档缺则顺带切省全域 z0–10 → ``regions/<province>_low.pmtiles``（登记 manifest）；
-    - 高档按 bbox 吸附的 0.5° 网格格切 z11–16 → ``tmp/tiles_hi/<cell>.pmtiles``（不登记）。
+    低档省全域 z0–10 + 高档 0.5° 网格格 z11–16 的切片统一走 ``tilebuild.slice_low_and_high``
+    （与 ``/api/tiles/ensure``、``/api/pbf/download`` 同一实现）。
 
     **任何异常都不抛**：返回 ``(None, err)`` 让调用方把 ``tiles_error`` 上报——路网包照常可用。
     """
     try:
         bbox = spec.bbox or city_bbox(spec.lat, spec.lng)
-        province = tb._province_from_pbf(pbf_path)
-        low = data_root / "regions" / f"{province}_low.pmtiles"
-        if not low.exists():
-            if progress:
-                progress("底图：切省低档（z0–10）…", 0.5)
-            tb.slice_pbf(pbf_path, low, profile=_TILE_PROFILE, bbox=None, maxzoom=tb.LOW_MAXZOOM)
-            tb._make_low_manifest_entry(data_root, low, pbf_path, _TILE_PROFILE, tb.LOW_MAXZOOM)
         cells = cells_of_bbox(bbox)
-        temp_dir = data_root / "tmp" / "tiles_hi"
-        for cell in cells:
-            target = temp_dir / f"{cell}.pmtiles"
-            if target.exists():
-                ts.record_temp_use(cell)
-                continue
-            if progress:
-                progress(f"底图：切 {cell}（z11–16）…", 0.7)
-            s, w, n, e = tb.cell_bounds(cell)
-            tb.slice_pbf(
-                pbf_path, target, profile=_TILE_PROFILE, bbox=(w, s, e, n), maxzoom=tb.HIGH_MAXZOOM
-            )
-            ts.record_temp_use(cell)
-        ts.enforce_temp_cap(data_root, keep_cells=set(cells))
+        _low, temp_dir = tb.slice_low_and_high(
+            data_root, pbf_path, cells, profile=_TILE_PROFILE, progress=progress
+        )
         return temp_dir, None
     except Exception as exc:  # 缺 tilemaker / 切片失败等——非致命
         if progress:
@@ -152,9 +134,10 @@ def _ensure_vector_tiles(
 
 
 class GeofabrikPbfSource(RegionSource):
-    """PBF 源：Geofabrik 省级 extract → packbuild(--bbox) 建路网（全离线，优先）。
+    """PBF 源：**本地** PBF → packbuild(--bbox) 建路网 + 切底图（全离线，优先）。
 
-    瓦片/地名索引先置 None（MVP 只保证路网；tilebuild/build_index 后接可在此扩展）。
+    **不再自动下载 PBF**（用户确认：下载只能在设置页手动触发）。本地无覆盖该区域的 PBF →
+    抛 ``RegionUnavailable``，由上层提示"去设置下载"（可继续降级 Overpass 建路网）。
     """
 
     name = "geofabrik"
@@ -165,21 +148,22 @@ class GeofabrikPbfSource(RegionSource):
         data_root: Path,
         progress: Progress | None = None,
     ) -> RegionProducts:
-        if not spec.geofabrik_url:
-            raise RegionUnavailable("缺少 Geofabrik extract URL（索引解析失败）")
-        # 本地 PBF 沿 extract URL 的路径层级落盘（任意国家：pbf/asia/china/sichuan-latest.osm.pbf）
-        url_path = spec.geofabrik_url.split("//", 1)[-1]
-        pbf = data_root / "pbf" / url_path.lstrip("/")
+        bbox = spec.bbox or city_bbox(spec.lat, spec.lng)
+        # 本地 PBF 按 header bbox 找（不认文件名）；兼容旧 URL 层级落盘（仅当文件确实在，不联网）
+        pbf = pbfstore.find_for_bbox(data_root, bbox)
+        if pbf is None and spec.geofabrik_url:
+            cand = data_root / "pbf" / spec.geofabrik_url.split("//", 1)[-1].lstrip("/")
+            if cand.exists():
+                pbf = cand
+        if pbf is None:
+            raise RegionUnavailable("本地无该区域 PBF，请在「设置 → 离线地图数据」下载对应省份 PBF")
+
         pack = data_root / "regions" / spec.city_id / "pack.json"
         if pack.exists():
             if progress:
                 progress("Geofabrik 产物缓存命中", 1.0)
         else:
             try:
-                if not pbf.exists():
-                    if progress:
-                        progress("Geofabrik：下载区域 PBF…", 0.1)
-                    _http_download(pbf, spec.geofabrik_url, progress)
                 if progress:
                     progress("Geofabrik：构建路网包…", 0.8)
                 # 与 build-routing-pack.sh 同口径：pyrosm 读 PBF → RoutingGraph（--bbox 局限本域）
@@ -198,10 +182,7 @@ class GeofabrikPbfSource(RegionSource):
                 raise RegionUnavailable(f"Geofabrik 获取失败: {exc}") from exc
 
         # pack 命中与否都尝试补切底图（本地 PBF 在则切；失败只记 tiles_error，不阻塞）
-        if pbf.exists():
-            tiles_path, tiles_error = _ensure_vector_tiles(spec, data_root, pbf, progress)
-        else:
-            tiles_path, tiles_error = None, "本地无该区域 PBF，跳过底图切片"
+        tiles_path, tiles_error = _ensure_vector_tiles(spec, data_root, pbf, progress)
         return RegionProducts(
             source=self.name, pack_path=pack, tiles_path=tiles_path, tiles_error=tiles_error
         )

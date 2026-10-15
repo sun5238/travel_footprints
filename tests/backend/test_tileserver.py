@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import pytest
 
+from pbf_fixture import mk_osm_pbf
+
 from travel import tilemanifest as tm
 from travel import tileserver as ts
 
@@ -101,6 +103,21 @@ def test_router_serves_and_out_of_bounds(tmp_path):
     cov = r.coverage()
     assert cov["bounds"] is not None
     assert cov["regions"][0]["kind"] == "legacy"
+
+
+def test_router_notices_new_temp_cell(tmp_path):
+    """刚切好的 tmp/tiles_hi/*.pmtiles 无需 manifest 变动即可被路由看见（盯目录 mtime）。
+
+    回归：曾出现"切片完成却仍 204"——路由只比 manifest/legacy mtime，新增临时高档格不可见。
+    """
+    Q = (3, 4, 4)
+    qb = ts.tile_bounds(*Q)
+    r = ts.TileRouter(tmp_path)  # 先建路由器（此刻 temp 目录不存在 → archives 空）
+    _mk(tmp_path / "tiles" / "region.pmtiles", [(0, 0, 0, b"X")], _pad(qb, 5.0))  # 只覆盖 z0
+    assert r.tile(*Q) is None  # z3 尚无覆盖
+    # 新增一个临时高档格（只动 tmp/tiles_hi/，不改 manifest/legacy）
+    _mk(tmp_path / "tmp" / "tiles_hi" / "cell.pmtiles", [(*Q, b"HI")], _pad(qb, 0.5))
+    assert r.tile(*Q) == b"HI"  # 无需重建路由器即可见
 
 
 def test_router_smaller_bbox_wins(tmp_path):
@@ -222,21 +239,18 @@ def test_endpoint_coverage(tmp_path):
         assert cov["regions"][0]["kind"] == "legacy"
 
 
-def test_endpoint_plan_local_pbf_present(tmp_path, monkeypatch):
+def test_endpoint_plan_local_pbf_present(tmp_path):
+    """plan 不联网：pbf_present 仅由**本地** PBF（按 header bbox，认范围不认名）决定。"""
     client, Q = _client_with_legacy(tmp_path, bounds=(25.0, 100.0, 35.0, 110.0))
-    # 打桩索引：解析出四川 extract
-    monkeypatch.setattr(
-        "travel.api.resolve_extract",
-        lambda lat, lng: {"urls": {"pbf": "https://x/asia/china/sichuan-latest.osm.pbf"}, "size": 12345},
-    )
-    (tmp_path / "pbf" / "x" / "asia" / "china").mkdir(parents=True, exist_ok=True)
-    (tmp_path / "pbf" / "x" / "asia" / "china" / "sichuan-latest.osm.pbf").write_bytes(b"pbf")
+    # 本地放一份覆盖四川的 PBF（异名、嵌套目录也一样能被找到）
+    mk_osm_pbf(tmp_path / "pbf" / "asia" / "china" / "sichuan-261006.osm.pbf", (26.04, 97.31, 34.33, 108.55))
     with client as c:
         body = c.post("/api/tiles/plan", json={"bbox": [30.0, 103.5, 30.5, 104.0]}).json()
         assert body["covered"] is True  # 落在 legacy 覆盖内
         assert body["pbf_present"] is True
         assert set(body["cells"]) == {"30.0_103.5", "30.0_104.0", "30.5_103.5", "30.5_104.0"}
-        assert body["est_bytes"] == 12345
+        assert body["est_bytes"] is None  # 不联网取大小
+        assert body["pbf_url"] is None
 
 
 def test_endpoint_plan_null_bbox(tmp_path):
@@ -249,32 +263,151 @@ def test_endpoint_plan_null_bbox(tmp_path):
         }
 
 
-def test_endpoint_ensure_needs_download(tmp_path, monkeypatch):
-    """缺本地 PBF 且 allow_download=false → 任务终止为 needs_download（不联网）。"""
+def test_endpoint_ensure_no_pbf_no_download(tmp_path, monkeypatch):
+    """缺本地 PBF → ensure 直接返回 ``no_pbf``（不入队、**绝不下载**）。"""
     from fastapi.testclient import TestClient
 
     from travel.main import create_app
 
-    monkeypatch.setattr(
-        "travel.api.resolve_extract",
-        lambda lat, lng: {"urls": {"pbf": "https://x/asia/china/sichuan-latest.osm.pbf"}},
-    )
     called = []
     monkeypatch.setattr("travel.api._http_download", lambda *a, **k: called.append(a))
     client = TestClient(create_app(tmp_path))
     with client as c:
-        jid = c.post("/api/tiles/ensure", json={"bbox": [30.0, 103.5, 30.5, 104.0]}).json()["job_id"]
+        body = c.post("/api/tiles/ensure", json={"bbox": [30.0, 103.5, 30.5, 104.0]}).json()
+        assert body["state"] == "no_pbf"
+        assert body["job_id"] is None
+        assert "设置" in body["message"]
+    assert called == []  # 绝不自动下载
+
+
+def test_endpoint_regions_ensure_does_not_download(tmp_path, monkeypatch):
+    """切城市（/regions/ensure）同样不自动下载 PBF（`_http_download` 未被调用）。"""
+    from fastapi.testclient import TestClient
+
+    from travel.main import create_app
+
+    called = []
+    monkeypatch.setattr("travel.region_acquirers._http_download", lambda *a, **k: called.append(a))
+    # 索引不可达（离线）→ 不解析 URL；无本地 PBF → Geofabrik 源直接报"去设置下载"
+    monkeypatch.setattr("travel.api.resolve_extract", lambda lat, lng: None)
+    monkeypatch.setattr("travel.region_acquirers._GEOFABRIK_INDEX.resolve_extract_url", lambda lat, lng: None)
+    # Overpass 降级也打掉（避免真联网）
+    def _no_overpass(*a, **k):
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr("travel.overpass_build.fetch_overpass_roads", _no_overpass)
+    client = TestClient(create_app(tmp_path))
+    with client as c:
+        jid = c.post("/api/regions/ensure", json={"city": {"name": "成都", "lat": 30.6, "lng": 104.0}}).json()["job_id"]
+        import time
+
         st = None
         for _ in range(200):
-            st = c.get(f"/api/tiles/ensure/{jid}").json()
+            st = c.get(f"/api/regions/ensure/{jid}").json()
             if st["state"] != "running":
                 break
-            import time
+            time.sleep(0.02)
+        assert st["state"] == "failed"
+    assert called == []
 
-            time.sleep(0.01)
-        assert st["state"] == "needs_download"
-        assert st["pbf_url"].endswith("sichuan-latest.osm.pbf")
-    assert called == []  # 绝不自动下载
+
+# ---------- /api/pbf 管理端点（本地清单 / 删除；resolve/download 需联网，单独打桩） ----------
+
+def test_endpoint_pbf_list_and_delete(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from travel.main import create_app
+
+    mk_osm_pbf(tmp_path / "pbf" / "asia" / "china" / "sichuan-261006.osm.pbf", (26.04, 97.31, 34.33, 108.55))
+    with TestClient(create_app(tmp_path)) as c:
+        items = c.get("/api/pbf").json()["items"]
+        assert len(items) == 1
+        assert items[0]["province"] == "sichuan"
+        assert items[0]["bbox"] == pytest.approx([26.04, 97.31, 34.33, 108.55], abs=1e-6)
+        d = c.request("DELETE", "/api/pbf", json={"rel_path": items[0]["rel_path"]})
+        assert d.status_code == 200 and d.json()["deleted"] is True
+        assert c.get("/api/pbf").json()["items"] == []
+        # 删除不存在/非法 → 400
+        assert c.request("DELETE", "/api/pbf", json={"rel_path": "pbf/nope.osm.pbf"}).status_code == 400
+
+
+def test_endpoint_pbf_resolve_and_download(tmp_path, monkeypatch):
+    """resolve 返回 extract 信息；download 落文件并（可选）切底图 —— 用打桩避免真联网/真切片。"""
+    from fastapi.testclient import TestClient
+
+    from travel.main import create_app
+
+    monkeypatch.setattr("travel.api.city_lookup", lambda q: (30.57, 104.07))
+    monkeypatch.setattr(
+        "travel.api.resolve_extract",
+        lambda lat, lng: {
+            "id": "asia/china/sichuan",
+            "name": "Sichuan",
+            "bbox": [97.31, 26.04, 108.55, 34.33],
+            "size": 999,
+            "urls": {"pbf": "https://dl.example/asia/china/sichuan-latest.osm.pbf"},
+        },
+    )
+    # 下载：写一份合法 PBF 到目标路径（免真联网）
+    from pbf_fixture import mk_osm_pbf
+
+    def fake_download(dest, url, progress=None):
+        if progress:
+            progress("下载…", 0.5)
+        mk_osm_pbf(dest, (26.04, 97.31, 34.33, 108.55))
+
+    monkeypatch.setattr("travel.api._http_download", fake_download)
+    sliced = []
+    monkeypatch.setattr(
+        "travel.tilebuild.slice_low_and_high",
+        lambda root, pbf, cells, profile="cycling", progress=None: sliced.append(cells) or (root, root),
+    )
+
+    with TestClient(create_app(tmp_path)) as c:
+        info = c.post("/api/pbf/resolve", json={"query": "成都"}).json()
+        assert info["region"]["id"] == "asia/china/sichuan"
+        assert info["size_bytes"] == 999
+        assert info["local_present"] is False
+
+        jid = c.post("/api/pbf/download", json={"query": "成都", "slice": True}).json()["job_id"]
+        import time
+
+        st = None
+        for _ in range(300):
+            st = c.get(f"/api/pbf/job/{jid}").json()
+            if st["state"] != "running":
+                break
+            time.sleep(0.02)
+        assert st["state"] == "done"
+        # 文件按 URL 层级落盘；下载后能被本地发现（resolve 变 local_present）
+        saved = tmp_path / "pbf" / "dl.example" / "asia" / "china" / "sichuan-latest.osm.pbf"
+        assert saved.exists()
+        assert c.post("/api/pbf/resolve", json={"query": "成都"}).json()["local_present"] is True
+        assert sliced  # 触发了切片（打桩）
+
+        # 本地已覆盖 → 再次「下载」应 400（改用更新）
+        assert c.post("/api/pbf/download", json={"query": "成都"}).status_code == 400
+
+        # 「更新」：按已下载文件的 header bbox 重新解析来源，覆盖重下到同一路径
+        overwritten = []
+
+        def fake_download2(dest, url, progress=None):
+            overwritten.append(str(dest))
+            mk_osm_pbf(dest, (26.04, 97.31, 34.33, 108.55))  # 覆盖写
+
+        monkeypatch.setattr("travel.api._http_download", fake_download2)
+        rel = saved.relative_to(tmp_path).as_posix()
+        jid2 = c.post("/api/pbf/update", json={"rel_path": rel}).json()["job_id"]
+        st2 = None
+        for _ in range(300):
+            st2 = c.get(f"/api/pbf/job/{jid2}").json()
+            if st2["state"] != "running":
+                break
+            time.sleep(0.02)
+        assert st2["state"] == "done"
+        assert overwritten and overwritten[0] == str(saved)  # 覆盖原文件，不是新建
+        # 更新非法路径 → 400
+        assert c.post("/api/pbf/update", json={"rel_path": "pbf/nope.osm.pbf"}).status_code == 400
 
 
 def test_lifespan_clears_temp_on_startup(tmp_path):

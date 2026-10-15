@@ -334,6 +334,7 @@ class TileRouter:
         self.root = Path(root)
         self._manifest_mtime: float | None = None
         self._legacy_mtime: float | None = None
+        self._temp_mtime: float | None = None
         self._archives: list[dict[str, Any]] = []
         self._reload()
 
@@ -348,16 +349,21 @@ class TileRouter:
             return None
 
     def _maybe_reload(self) -> None:
+        # 除 manifest / legacy 外，还要盯**临时高档目录**本身——新切的 0.5° 格只在
+        # tmp/tiles_hi/ 里增删（不改 manifest），目录 mtime 会随之变化；否则刚切好的
+        # 高档瓦片要等下次 manifest 变动（或重启）才被路由看见。
         cur = (
             self._stat_mtime(manifest_path(self.root)),
             self._stat_mtime(self.root / "tiles" / "region.pmtiles"),
+            self._stat_mtime(self.temp_dir),
         )
-        if cur != (self._manifest_mtime, self._legacy_mtime):
+        if cur != (self._manifest_mtime, self._legacy_mtime, self._temp_mtime):
             self._reload()
 
     def _reload(self) -> None:
         self._manifest_mtime = self._stat_mtime(manifest_path(self.root))
         self._legacy_mtime = self._stat_mtime(self.root / "tiles" / "region.pmtiles")
+        self._temp_mtime = self._stat_mtime(self.temp_dir)
         archives: list[dict[str, Any]] = []
 
         # 1) 持久低档（manifest 登记）

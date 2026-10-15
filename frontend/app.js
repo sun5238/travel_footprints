@@ -13,18 +13,20 @@ import {
 } from "/logic.js";
 import {
   bboxOfLine,
-  boundsWithinUnion,
+  defaultLastCity,
   emptyEditorState,
   editorReducer,
   gridCellsOf,
   loopCenterBaseVisible,
   loopPlanGate,
   modeLabel as rbModeLabel,
+  parseLastCity,
   pointsToPayload,
   shouldRefreshPointName,
   sliceLineByKm,
   smoothPathD,
   splitCandidatesByCommon,
+  tilesCovered,
 } from "/logic_routebook.js";
 import { makeBaseStyle, LOCAL_VECTOR_LAYERS } from "/mapstyle.js";
 
@@ -273,6 +275,7 @@ createApp({
         const cc = (cities.value || []).find((x) => x.id === cityId);
         if (cc) {
           if (rbCityFlyControl) rbCityFlyControl.setCity(cc.name);
+          lastCity.value = { name: cc.name, lng: cc.lng, lat: cc.lat }; // 记住城市（下次进编辑器居中）
           if (rbMap) rbMap.flyTo({ center: [cc.lng, cc.lat], zoom: 9, duration: 600 });
           ensureRegionForCity(cc); // 切城市 → 确保区域路网产物就绪（PBF 优先/Overpass 降级）
         }
@@ -316,8 +319,10 @@ createApp({
           return;
         }
         if (st.state === "failed") {
-          rbRegionStatus.value = `区域数据不可用：${st.message || ""}`;
-          toast(st.message || "区域数据不可用");
+          const msg = st.message || "";
+          rbRegionStatus.value = `区域数据不可用：${msg}`;
+          // 缺本地 PBF → 统一引导去设置手动下载（不自动联网下载）
+          toast(/PBF/i.test(msg) ? "本地无该区域 PBF，请在「设置 → 离线地图数据」下载" : (msg || "区域数据不可用"));
           return;
         }
         rbRegionStatus.value = st.message || "区域数据准备中…";
@@ -909,13 +914,23 @@ createApp({
     const rbRegionStatus = ref("");
     // 地图内嵌图例：默认隐藏，点"图例"按钮开关
     const rbShowLegend = ref(false);
-    // 底图切换：true=本地矢量（默认，样式 layout 已设），false=在线 OSM 栅格。
-    // 开关只作用于编辑器地图 rbMap；切在线时隐藏本地矢量，避免"叠画"。
-    const rbLocalBase = ref(true);
-    function toggleLocalBase() {
-      rbLocalBase.value = !rbLocalBase.value;
-      setLocalBase(rbMap, rbLocalBase.value);
+    // 在线底图开关（**仅编辑器 rbMap**，默认关、持久化）：true=在线 OSM 栅格、false=本地矢量。
+    // 首页看板固定用在线栅格，**不受本开关影响**（见 ensureMap）。
+    const onlineBase = ref(window.localStorage.getItem("tf-online-base") === "1");
+    watch(onlineBase, (v) => window.localStorage.setItem("tf-online-base", v ? "1" : "0"));
+    function toggleOnlineBase() {
+      onlineBase.value = !onlineBase.value;
+      if (rbMap) setLocalBase(rbMap, !onlineBase.value);
     }
+    // 地图记忆（**仅编辑器**）：记住上次选中的城市（名 + 中心坐标），重进编辑器即居中该城市；
+    // 不恢复上次平移/缩放后的镜头（简化实现）。首次=首都北京。
+    const lastCity = ref(parseLastCity(window.localStorage.getItem("tf-last-city")) || defaultLastCity());
+    watch(lastCity, (v) => window.localStorage.setItem("tf-last-city", JSON.stringify(v || defaultLastCity())));
+    // PBF 管理（设置页）：本地清单 + 手动下载（唯一下载入口）+ 进度。
+    const pbfItems = ref([]);
+    const pbfQuery = ref("");
+    const pbfBusy = ref(false);
+    const pbfJob = reactive({ running: false, progress: 0, message: "" });
     let rbMap = null;
     let rbMarkers = [];
 
@@ -1218,6 +1233,7 @@ createApp({
         _leaveEditorToList();
       }
       view.value = v;
+      if (v === "settings") loadPbfs(); // 进设置页拉本地 PBF 清单
     }
 
     // 统一提交（草稿=POST 建书 + 几何；已存在=单次 PATCH 全字段）。之后清 dirty。
@@ -1889,6 +1905,9 @@ createApp({
     let rbTileEnsureBusy = false; // 同一时刻只跑一个补切任务
     let rbTileVersion = 0; // 覆盖更新后 bump，给瓦片 URL 加版本参数强刷已缓存的 204
     let rbTilePromptKey = ""; // 已提示下载的视口键（避免平移时反复弹确认）
+    // 矢量底图源最大 zoom（与 mapstyle region source / 后端 HIGH_MAXZOOM 对齐）；更高 zoom
+    // 由 MapLibre overzoom，故覆盖判定把 zoom 夹到该值，避免 z17+ 永远"未覆盖"而空转补切。
+    const TILE_SRC_MAXZOOM = 16;
 
     async function loadCoverage() {
       try {
@@ -1932,12 +1951,151 @@ createApp({
       return { south: bb.getSouth(), west: bb.getWest(), north: bb.getNorth(), east: bb.getEast() };
     }
 
+    // ---- PBF 管理（设置页）：本地清单 + 手动下载（唯一下载入口）+ 进度 ----
+    async function loadPbfs() {
+      try {
+        const r = await (await api("/pbf")).json();
+        pbfItems.value = r.items || [];
+      } catch (_e) {
+        pbfItems.value = [];
+      }
+    }
+
+    function fmtBytes(n) {
+      if (!n && n !== 0) return "—";
+      if (n >= 1048576) return `${(n / 1048576).toFixed(0)} MB`;
+      if (n >= 1024) return `${(n / 1024).toFixed(0)} KB`;
+      return `${n} B`;
+    }
+
+    async function pollPbfJob(jobId, tries = 3600) {
+      for (let i = 0; i < tries; i++) {
+        await new Promise((r) => setTimeout(r, 500));
+        let st;
+        try {
+          st = await (await api(`/pbf/job/${jobId}`)).json();
+        } catch (_e) {
+          continue;
+        }
+        pbfJob.progress = st.progress || 0;
+        pbfJob.message = st.message || "";
+        if (st.state !== "running") return st;
+      }
+      return { state: "timeout" };
+    }
+
+    // 输入地名（如"成都"）→ resolve（取省份/大小/是否已有）→ 用户确认 → 下载 → 轮询进度 → 补切。
+    async function downloadPbfByPlace() {
+      const q = (pbfQuery.value || "").trim();
+      if (!q) return;
+      pbfBusy.value = true;
+      pbfJob.running = true;
+      pbfJob.progress = 0;
+      pbfJob.message = "解析区域…";
+      try {
+        let info;
+        try {
+          info = await (
+            await api("/pbf/resolve", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ query: q }),
+            })
+          ).json();
+        } catch (e) {
+          toast(`无法解析「${q}」：${String(e.message || e)}`);
+          return;
+        }
+        const region = (info.region && (info.region.name || info.region.id)) || q;
+        const mb = info.size_bytes ? `${(info.size_bytes / 1048576).toFixed(0)}MB` : "大小未知";
+        if (info.local_present) {
+          // 已下载过 → 不重复下载；更新走列表里对应的「更新」按钮
+          toast(`本地已有「${region}」PBF，请在下方列表点「更新」`);
+          return;
+        }
+        if (!window.confirm(`下载「${region}」PBF（约 ${mb}）并切底图？\n（需联网，仅此一次）`)) return;
+        const resp = await (
+          await api("/pbf/download", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ query: q, slice: true }),
+          })
+        ).json();
+        const st = await pollPbfJob(resp.job_id);
+        if (st.state === "done") {
+          toast(`「${region}」PBF 就绪`);
+          await loadPbfs();
+          await loadCoverage();
+          refreshRbTiles();
+        } else {
+          toast(st.message || "下载失败");
+        }
+      } catch (e) {
+        toast(String(e.message || e));
+      } finally {
+        pbfBusy.value = false;
+        pbfJob.running = false;
+        pbfJob.progress = 0;
+        pbfJob.message = "";
+      }
+    }
+
+    // 更新：针对**已下载**的某个 PBF（覆盖重下）；与"下载新区域"分开（不同按钮）。
+    async function updatePbf(item) {
+      if (!item) return;
+      if (!window.confirm(`重新下载「${item.name}」并覆盖原文件？\n（需联网）`)) return;
+      pbfBusy.value = true;
+      pbfJob.running = true;
+      pbfJob.progress = 0;
+      pbfJob.message = "解析来源…";
+      try {
+        const resp = await (
+          await api("/pbf/update", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ rel_path: item.rel_path }),
+          })
+        ).json();
+        const st = await pollPbfJob(resp.job_id);
+        if (st.state === "done") {
+          toast(`「${item.name}」已更新`);
+          await loadPbfs();
+        } else {
+          toast(st.message || "更新失败");
+        }
+      } catch (e) {
+        toast(String(e.message || e));
+      } finally {
+        pbfBusy.value = false;
+        pbfJob.running = false;
+        pbfJob.progress = 0;
+        pbfJob.message = "";
+      }
+    }
+
+    async function deletePbf(item) {
+      if (!item) return;
+      if (!window.confirm(`删除本地 PBF「${item.name}」？（已切的瓦片不受影响）`)) return;
+      try {
+        await api("/pbf", {
+          method: "DELETE",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ rel_path: item.rel_path }),
+        });
+        toast("已删除");
+        await loadPbfs();
+      } catch (e) {
+        toast(String(e.message || e));
+      }
+    }
+
     async function ensureRbTilesForViewport() {
       if (!rbMap) return;
       const bounds = rbViewportBounds();
+      const zoom = Math.min(rbMap.getZoom(), TILE_SRC_MAXZOOM);
       if (!rbCoverage) await loadCoverage();
-      const union = rbCoverage && rbCoverage.bounds;
-      if (union && boundsWithinUnion(bounds, union)) return; // 已完全覆盖
+      // 覆盖判定含 zoom：并集内但 zoom 超过已切档（如框内 z15 而只切到 z14）仍需补切。
+      if (tilesCovered(bounds, zoom, rbCoverage)) return;
       if (rbTileEnsureBusy) return;
       const bbox = [bounds.south, bounds.west, bounds.north, bounds.east];
       let plan;
@@ -1953,40 +2111,14 @@ createApp({
         return;
       }
       if (!plan.pbf_present) {
-        // 无本地 PBF → 留白 + 提示下载（用户确认才下载，绝不自动联网）
+        // 无本地 PBF → 只提示去设置手动下载（**绝不自动联网下载**）
         const key = gridCellsOf(bounds).join("|");
         if (key === rbTilePromptKey) return;
         rbTilePromptKey = key;
-        const cells = (plan.cells || []).length;
-        const mb = plan.est_bytes ? `${(plan.est_bytes / 1048576).toFixed(0)}MB` : "大小未知";
-        if (!window.confirm(`本地无该区域底图数据。\n下载 PBF（约 ${mb}）并切 ${cells} 个网格格？\n（仅此一次，需联网）`)) {
-          return;
-        }
-        rbTileEnsureBusy = true;
-        try {
-          const resp = await (
-            await api("/tiles/ensure", {
-              method: "POST",
-              headers: { "content-type": "application/json" },
-              body: JSON.stringify({ bbox, allow_download: true }),
-            })
-          ).json();
-          const st = await pollTilesJob(resp.job_id);
-          if (st.state === "done") {
-            await loadCoverage();
-            refreshRbTiles();
-            toast("底图就绪");
-          } else {
-            toast(st.message || "底图下载/切片失败");
-          }
-        } catch (e) {
-          toast(String(e.message || e));
-        } finally {
-          rbTileEnsureBusy = false;
-        }
+        toast("本地无该区域底图数据，请到「设置 → 离线地图数据」下载对应省份 PBF");
         return;
       }
-      // 本地 PBF 覆盖 → 静默补切（无提示、不联网）
+      // 有本地 PBF → 静默补切（无提示、不联网）
       rbTileEnsureBusy = true;
       try {
         const resp = await (
@@ -1996,7 +2128,12 @@ createApp({
             body: JSON.stringify({ bbox, allow_download: false }),
           })
         ).json();
-        const st = await pollTilesJob(resp.job_id);
+        if (resp.state === "no_pbf") {
+          rbTilePromptKey = gridCellsOf(bounds).join("|");
+          toast("本地无该区域底图数据，请到「设置 → 离线地图数据」下载对应省份 PBF");
+          return;
+        }
+        const st = resp.job_id ? await pollTilesJob(resp.job_id) : resp;
         if (st.state === "done") {
           await loadCoverage();
           refreshRbTiles();
@@ -2005,6 +2142,11 @@ createApp({
         /* 静默：失败留白可重试，不影响路网包与规划 */
       } finally {
         rbTileEnsureBusy = false;
+      }
+      // 补切期间视口可能已移到新区域 → 收尾再检一次（已覆盖则直接返回）。
+      const zNow = rbMap ? Math.min(rbMap.getZoom(), TILE_SRC_MAXZOOM) : 0;
+      if (rbMap && !tilesCovered(rbViewportBounds(), zNow, rbCoverage)) {
+        setTimeout(() => ensureRbTilesForViewport(), 120);
       }
     }
 
@@ -2025,30 +2167,38 @@ createApp({
         });
         return;
       }
+      // 恢复上次选中城市（localStorage，仅城市中心；不恢复镜头）；首次无记录 → 首都北京。看板不参与。
+      const storedCity = window.localStorage.getItem("tf-last-city");
+      const lc = parseLastCity(storedCity) || defaultLastCity();
       rbMap = new maplibregl.Map({
         container: "rb-map",
-        center: [116.4, 39.9], // 默认首都北京（需求 1）
-        zoom: 5,
+        center: [lc.lng, lc.lat],
+        zoom: storedCity ? 9 : 5,
         maxPitch: 85,
         style: makeBaseStyle("rb-bg"),
       });
-      // 底图默认本地矢量（makeBaseStyle layout 默认可见）；无需在线探测。
+      // 底图：本地矢量（默认）或在线 OSM 栅格（onlineBase 开）——仅编辑器受此开关管。
+      rbMap.on("load", () => setLocalBase(rbMap, !onlineBase.value));
       if (typeof window !== "undefined") window.__rbMap = rbMap;
       rbMap.addControl(new maplibregl.NavigationControl({ showCompass: true, visualizePitch: true }), "top-left");
       rbMap.addControl(new Terrain3DToggle(rbMap), "top-left");
       rbMap.addControl(new SlopeToggle(rbMap, rbRouteLineString), "top-left");
       rbCityFlyControl = new CityFlyControl({
         getMap: () => rbMap,
+        defaultCity: lc.name,
         onAll: () => {
-          // 清空输入 → 回默认中心（首都北京）。
+          // 清空输入 → 回默认中心（首都北京），并更新记忆城市。
           rbSelectCity(null);
-          if (rbMap) rbMap.flyTo({ center: [116.4, 39.9], zoom: 5, duration: 600 });
+          lastCity.value = defaultLastCity();
+          const d = defaultLastCity();
+          if (rbMap) rbMap.flyTo({ center: [d.lng, d.lat], zoom: 5, duration: 600 });
         },
         onPick: async (q, m) => {
           // 输入城市名 → 在线 geocode 坐标 flyTo；若该城市刚好是本地已有城市，
           // 顺带联动地址匹配作用域（回 rbSelectCity）。
           const hit = await cityFlySearch(q, m);
           if (hit) {
+            lastCity.value = { name: hit.name || q, lng: hit.lng, lat: hit.lat };
             const localCity = (cities.value || []).find((c) => c.name === hit.name);
             if (localCity) rbSelectCity(localCity.id);
             return hit;
@@ -2066,29 +2216,13 @@ createApp({
         const f = rbMap.queryRenderedFeatures(e.point, { layers: ["rb-route", "rb-candidates-layer"] });
         rbMap.getCanvas().style.cursor = f.length ? "pointer" : "";
       });
-      // 出框补切：平移/缩放停下后（去抖）检查视口是否出并集，出则静默补切或提示下载。
+      // 出框补切：平移/缩放停下后（去抖）检查视口是否出并集/超档，出则静默补切或提示下载。
       let rbMoveTimer = null;
       rbMap.on("moveend", () => {
         if (rbMoveTimer) clearTimeout(rbMoveTimer);
         rbMoveTimer = setTimeout(() => { ensureRbTilesForViewport(); }, 450);
       });
-      loadCoverage(); // 进入编辑器先拉一次覆盖
-      // 需求 1：首次进编辑器按出口 IP 定位城市（在线匿名，失败静默回默认首都）。
-      (async () => {
-        try {
-          const g = await (await api("/geoip")).json();
-          if (g && g.lat != null && g.lng != null) {
-            rbMap.flyTo({ center: [g.lng, g.lat], zoom: 9, duration: 600 });
-            // IP 定位到城市 → 同步显示当前城市（如"成都市"只取省名/城市首段）
-            if (g.city && rbCityFlyControl) {
-              const raw = String(g.city).replace(/市$/, "");
-              rbCityFlyControl.setCity(raw);
-            }
-          }
-        } catch (_e) {
-          /* 在线 geoip 失败 → 保持默认首都 */
-        }
-      })();
+      loadCoverage().then(() => ensureRbTilesForViewport()); // 进编辑器先拉覆盖 + 检一次当前视口
       // 建图成功后立即同步一次路径线/标记——若本次调用源自 rAF 延迟路径，
       // syncRbMap 之前因 rbMap=null 提前返回了，这里补上，确保线不丢。
       syncRbMap({ fitViewport: true });
@@ -2605,8 +2739,17 @@ createApp({
       rbShowLoopCenter,
       rbRegionStatus,
       rbShowLegend,
-      rbLocalBase,
-      toggleLocalBase,
+      onlineBase,
+      toggleOnlineBase,
+      pbfItems,
+      pbfQuery,
+      pbfBusy,
+      pbfJob,
+      loadPbfs,
+      downloadPbfByPlace,
+      updatePbf,
+      deletePbf,
+      fmtBytes,
       filteredRbList,
       rbModeLabel,
       createRb,
@@ -2878,6 +3021,12 @@ createApp({
             <option value="en">English</option>
           </select>
         </div>
+        <div class="field">
+          <label style="display:flex;align-items:center;gap:8px">
+            <input type="checkbox" :checked="onlineBase" @change="toggleOnlineBase()" />
+            <span>在线底图（OSM 栅格）<span class="muted" style="font-size:11px;display:block">默认关；仅影响路书编辑器（首页看板固定用在线栅格）</span></span>
+          </label>
+        </div>
       </div>
       <div class="panel">
         <h2>数据</h2>
@@ -2890,6 +3039,38 @@ createApp({
           </label>
         </div>
         <div class="muted" style="margin-top:10px">恢复为整体覆盖，媒体文件会原样还原。</div>
+      </div>
+      <div class="panel" style="grid-column:1 / -1">
+        <h2>离线地图数据（PBF）</h2>
+        <div class="muted" style="font-size:12px;margin-bottom:8px">
+          输入地名下载对应**省份**的 OSM PBF（PBF 只按省提供，如输入"成都"下载四川省）。这是底图下载的**唯一入口**，下载后可离线切瓦片。
+        </div>
+        <div class="form-inline">
+          <div class="field" style="flex:1 1 240px">
+            <label>地名（如 成都 / 北京）</label>
+            <input v-model="pbfQuery" placeholder="输入地名" @keyup.enter="downloadPbfByPlace" />
+          </div>
+          <button class="primary" :disabled="pbfBusy || !pbfQuery.trim()" @click="downloadPbfByPlace">
+            {{ pbfBusy ? '处理中…' : '下载' }}
+          </button>
+        </div>
+        <div v-if="pbfJob.running" class="pbf-progress">
+          <progress :value="pbfJob.progress" max="1"></progress>
+          <span class="muted" style="font-size:12px">{{ Math.round((pbfJob.progress || 0) * 100) }}% · {{ pbfJob.message }}</span>
+        </div>
+        <div style="margin-top:10px">
+          <div v-if="!pbfItems.length" class="empty">暂无本地 PBF</div>
+          <div v-for="it in pbfItems" :key="it.rel_path" class="pbf-row">
+            <div style="min-width:0">
+              <strong>{{ it.name }}</strong>
+              <span class="muted" style="font-size:11px;display:block">
+                {{ it.province }} · {{ fmtBytes(it.size_bytes) }}<template v-if="it.bbox"> · {{ it.bbox.map((x) => x.toFixed(2)).join(', ') }}</template>
+              </span>
+            </div>
+            <button class="button" :disabled="pbfBusy" style="margin-left:auto;font-size:12px;padding:3px 10px" title="重新下载并覆盖该 PBF" @click="updatePbf(it)">更新</button>
+            <button class="icon" title="删除该 PBF" @click="deletePbf(it)" v-html="ICON_TRASH"></button>
+          </div>
+        </div>
       </div>
       <div class="panel">
         <h2>概览</h2>
@@ -3107,9 +3288,9 @@ createApp({
           <div v-if="rbBusy" style="position:absolute;left:50%;top:12px;transform:translateX(-50%);z-index:3;font-size:12px;line-height:1;padding:6px 14px;border-radius:14px;background:rgba(37,99,235,.92);color:#fff;box-shadow:0 1px 4px rgba(0,0,0,.3);pointer-events:none">
             规划中…
           </div>
-          <!-- 底图切换（在线 OSM 栅格 ↔ 本地离线矢量）：在线为主、本地兜底；默认在线，避免叠画分裂感 -->
-          <button @click="toggleLocalBase()" style="position:absolute;left:10px;bottom:12px;z-index:2;font-size:12px;padding:4px 10px;border-radius:4px;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.25)">
-            {{ rbLocalBase ? '底图·本地' : '底图·在线' }}
+          <!-- 底图切换（本地离线矢量 ↔ 在线 OSM 栅格）：默认本地；与设置页开关联动 -->
+          <button @click="toggleOnlineBase()" style="position:absolute;left:10px;bottom:12px;z-index:2;font-size:12px;padding:4px 10px;border-radius:4px;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.25)">
+            {{ onlineBase ? '底图·在线' : '底图·本地' }}
           </button>
           <!-- 地图内嵌图例：默认隐藏，点击"图例"开关显示（描表达式瓦片图层配色） -->
           <button class="rb-legend-btn" @click="rbShowLegend = !rbShowLegend" style="position:absolute;left:86px;bottom:25px;z-index:2;font-size:12px;padding:4px 10px;border-radius:4px;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.25)">

@@ -91,7 +91,8 @@ travel_data/
   - 时间轴：行程 -> 日期 -> visit 事件，可展开；
   - 过滤栏：年份/时间范围、城市、POI 类型、是否带媒体、关键词全文、标签，可组合。
 - 详情页：城市 -> POI -> visit 时间线 -> 媒体网格。
-- 设置页：数据目录、导出/导入 zip、离线瓦片管理、在线图源开关（默认关）。
+- 设置页：数据目录、导出/导入 zip、**离线地图数据（PBF）**（地名→下载/更新/删除，下载唯一入口，带进度条）、在线底图开关（OSM 栅格，默认关，只影响编辑器地图）。
+- 地图记忆：**路书编辑器**只记住上次选中的**城市**（名 + 中心坐标，`localStorage: tf-last-city`），重进编辑器即**居中该城市**（不恢复上次平移/缩放镜头——更简单，也够用）；首次默认首都北京；不再按 IP 自动定位（`/geoip` 定位已移除）。**首页看板**固定全球视角，不参与记忆。
 
 ## 7. 地图与瓦片
 
@@ -105,19 +106,21 @@ travel_data/
 - **多包不拼接**：`packbuild`/`RoutingGraph` 为单 PBF 单图；跨包拼接（多 PBF 节点 id 合并）工程量大且易错，明确不做——走廊包/城市包各自是自足单图。
 - **取数策略：两级，PBF 优先、Overpass+在线瓦片降级**（`region_acquirers.py` 以**策略模式**实现，两种源共用同一 `RegionSource` 接口，业务层只依赖抽象、不耦合具体源）：
   - **PBF 源（Geofabrik 主 / BBBike 兜底）**：一次下载整块区域 → `packbuild --bbox` 建路网 pack + tilebuild 切瓦片 + build_index 地名索引（全离线，最完整，**优先**）。本机 Geofabrik 裸连不稳 → 断点续传 + SHA256 + 重试 + `--pbf` 手投兜底。
-  - **Overpass + 在线瓦片源**：Geofabrik/BBBike 不可达时降级——路网用 Overpass（`poly` 按城市现拉 → `overpass_build` 建 pack，产物与 PBF 同构可替换，落盘缓存 `regions/<city>/pack.json`）；**瓦片用在线 OSM 栅格作显示层兜底**（政策内：非批量、不缓存；国内通常仍拉不动 → 灰底兜底，本源不产瓦片）。
+  - **Overpass 降级**：Geofabrik/BBBike 不可达时降级——路网用 Overpass（`poly` 按城市现拉 → `overpass_build` 建 pack，产物与 PBF 同构可替换，落盘缓存 `regions/<city>/pack.json`）；本源**不产瓦片**。缺本地 PBF 时底图留白并**提示去设置页手动下载**对应省份 PBF——**运行期不再自动回退到在线瓦片**（在线 OSM 栅格降级为编辑器可选底图，见 §7.5）。
   - 源按区域"先试 PBF、失败转 Overpass"，结果缓存；PBF 可达后对同区域覆盖重建。`overpass_build` 与 `packbuild` 产物同为 pack.json，无缝替换。
 - **取数管线（已实现，region_acquirers.py）**：切城市即触发——编辑器选城市 → `POST /api/regions/ensure`（**秒回 job_id**，解析+取数在后台线程，`GET /regions/ensure/{job_id}` 轮询进度）→ `acquire_region` 按序尝试，成功后把 `Archive.region_id` 切到该城市（下个 `/planner` 读 `regions/<city>/pack.json`）；失败仅提示、不阻塞规划（region_id 保持默认）。
   - **目标解析不依赖内建省表**：`GeofabrikIndex` 对 `index-v1.json`（官方在线、自动更新）按**城市坐标 bbox 点包含 + 最小面积**挑出最深 extract（任意国家通用）；不可达/无匹配 → 退化 Overpass。前端底部状态行显示进度与来源（下载 PBF/建包中/就绪（Overpass 路网|本地 PBF））。
 - **BBBike 自定义框**：留为"体积极致省"的后置优化（等渲染十几分钟 + 框交集管理），M3 MVP 不做。
-- **在线栅格瓦片定位**：`tile.openstreetmap.org` 现成栅格（1）政策禁批量缓存、（2）国内 30/30 拉不动、（3）不可定制样式 → **只作 Overpass 降级源的显示层兜底**，不作为离线/骑行底图方案主路；离线/可定制底图走"PBF 本地切片自烘"。
-- **下载时机前置**：**城市包**在"进入路书编辑器、选定规划区域（如'成都市'）"时触发下载（先查本地缓存，无则构建，**不是路线保存后**）；**走廊包**在"输入起终点并触发规划"时触发构建。二者都必须早于算路——骑行/徒步自动算路的硬前置是 RoutingGraph，零缓释（没 Graph 就算不出路），故包必须在规划开始前就位。
+- **在线栅格瓦片定位**：`tile.openstreetmap.org` 现成栅格（1）政策禁批量缓存、（2）国内 30/30 拉不动、（3）不可定制样式 → **降级为设置页可选底图（默认关）**，不作降级兜底、也不作离线/骑行底图方案主路；离线/可定制底图走"PBF 本地切片自烘"。
+- **PBF 下载 / 更新 = 显式手动（唯一入口）**：设置页「离线地图数据（PBF）」分两个动作——**下载**（输入地名 → 解析省级 extract → 落盘；该区域已存在则提示改用更新）与**更新**（针对列表里**已下载**的某个 PBF，按它的 header bbox 重新解析来源并**覆盖**重下）。均带进度条。**运行期任何场景（出框补切、切城市 `/regions/ensure`）都不自动下载**，缺本地 PBF 一律提示去设置页。接口：`GET /api/pbf`（清单）、`POST /api/pbf/resolve`（预览/取大小）、`POST /api/pbf/download`（新区域）、`POST /api/pbf/update`（已有文件）、`DELETE /api/pbf`、任务进度 `GET /api/pbf/job/{job_id}`。
+- **本地 PBF 按 bbox 发现（不认文件名）**：`pbfstore.read_pbf_bbox` 纯 stdlib 解析 OSM PBF `HeaderBlock.bbox`，`find_for_bbox` 选"header bbox 覆盖查询框且最小"的本地 `pbf/**/*.pbf`——文件名/目录名任意（`sichuan-261006.osm.pbf`、异名、嵌套均可）。
+- **下载时机前置**：**城市包**在"进入路书编辑器、选定规划区域（如'成都市'）"时**用本地已下载 PBF**构建（无本地 PBF → 提示去设置页下载，**不再自动联网下载**）；**走廊包**在"输入起终点并触发规划"时触发构建。二者都必须早于算路——骑行/徒步自动算路的硬前置是 RoutingGraph，零缓释（没 Graph 就算不出路），故包必须在规划开始前就位。
 - **国内可达性**：Geofabrik 在欧洲、国内裸连不稳。脚本支持断点续传 + SHA256 校验 + 重试；失败时明确提示"可手动下载 PBF 放入指定目录后续跑"，保留 `--pbf` 手投兜底（沿用 `build-routing-pack.sh` 模式）。
 
 ### 7.2 一份 PBF 三份产物
 下载完一份区域 PBF 后同步生成三份产物（工程上**复用 `build-routing-pack.sh` 的下载/版本骨架新增 `build-tiles.sh`，共享同一份 PBF**）：
 - **产物 1 · RoutingGraph（`routing/pack.json`）**：`pyrosm` 抽 highway → 拓扑图，A\* 算路用。**M4 已实现**（`scripts/build-routing-pack.sh` + `packbuild.py`），模式无关单包——每边只带 category 字符串，driving/cycling/walking 三模式运行时按 `_BASE_WEIGHT[mode][cat]` 过滤。重建贵（扫 PBF 建拓扑数分钟）→ **落盘**。
-- **产物 2 · 矢量底图（多区域并集）**：`tilemaker` 切矢量瓦片，后端 `TileRouter`（`tileserver.py`）按 bbox **并集路由** `/api/tiles/{z}/{x}/{y}`——未覆盖返回 **204**（MapLibre 当空层）。容器取 `.pmtiles` 而非 `.mbtiles`（单文件、Range 请求）。**两档**：低档省全域 **z0–10 持久**（`regions/<province>_low.pmtiles`，`regions/index.json` 登记）；高档 **0.5° 网格格 z11–16** 会话临时（`tmp/tiles_hi/<cell>.pmtiles`，**退出/启动即清**、设会话内软上限 LRU 驱逐）。tilemaker 运行期注意：**`maxzoom <= basezoom`**（硬约束，故本档 `basezoom=16`）；`maxzoom` 覆盖靠生成临时 config（无 CLI）。重建贵（切片数分钟）→ 落盘/缓存。**M3 新做**。
+- **产物 2 · 矢量底图（多区域并集）**：`tilemaker` 切矢量瓦片，后端 `TileRouter`（`tileserver.py`）按 bbox **并集路由** `/api/tiles/{z}/{x}/{y}`——未覆盖返回 **204**（MapLibre 当空层）。容器取 `.pmtiles` 而非 `.mbtiles`（单文件、Range 请求）。**两档**：低档省全域 **z0–10 持久**（`regions/<province>_low.pmtiles`，`regions/index.json` 登记）；高档 **0.5° 网格格 z11–16** 会话临时（`tmp/tiles_hi/<cell>.pmtiles`，**退出/启动即清**、设会话内软上限 LRU 驱逐）。tilemaker 运行期注意：**`maxzoom <= basezoom`**（硬约束，故本档 `basezoom=16`）；`maxzoom` 覆盖靠生成临时 config（无 CLI）。重建贵（切片数分钟）→ 落盘/缓存。**路由热更**：`TileRouter` 除 manifest/legacy 外还盯 `tmp/tiles_hi/` **目录 mtime**——新切的格无需重启/无需 manifest 变动即可见。切片核心唯一实现 `tilebuild.slice_low_and_high`（低档+高档，`/api/tiles/ensure`、`/api/pbf/download`、`_ensure_vector_tiles` 共用）。**M3 新做**。
 - **产物 3 · PBF 地名索引（内存）**：扫 PBF 抽带 `name=` 要素（数十万级）建内存索引，"输入地名→坐标"零联网零外发，是 §11"在线地理编码"的**离线等价替代**。重建便宜（扫 PBF 抽 name 数秒）→ **只在内存**，App 启动时由已落盘 PBF 重建，不落盘。**M3 新做**。
 
 ### 7.3 瓦片档位与缩放分级（按场景裁剪）
@@ -143,13 +146,15 @@ travel_data/
 
 ### 7.5 在线图源
 - 显式开关、默认关。开启时走匿名 OSM 瓦片（无账号、不画像，§9 边界内可接受），但失去离线+定制能力，受 OSM 政策限速、禁批量缓存。
+- **落地**：设置页「在线底图（OSM 栅格）」开关（`localStorage: tf-online-base`，**只影响路书编辑器地图**）；编辑器内亦有「底图·本地/在线」按钮联动同一开关。**首页看板固定用在线 OSM 栅格**（全球足迹概览，本地矢量几乎无覆盖）。
+- **不再作降级兜底**：Geofabrik/Overpass 不可达时不再自动切在线瓦片，改为提示去设置页手动下载 PBF（见 §7.1/§7.2）。
 
 ### 7.6 已知取舍
 - OSM 国内街道级数据弱（郊区/新建小区缺失、滞后半年~1 年）；高德 JS API 不支持离线；国内图源授权后议。
 - 实时路况/拥堵、高德级精准转向限制/限速：离线方案固有缺失（离线高德/腾讯同样给不了且需鉴权）。OSM 数据覆盖的"街道底图 + 静态地物 + 静态 POI"对"个人足迹参照底图 + 路书规划"够用。
 - 少数 OSM 中国要素只有英文名/拼音（绘制者参差），地名索引须同时纳入 `name` + `name:en`，匹配不到 fallback 拼音转写。
 - 卫星影像非 OSM 数据（Esri/Maxar 商业源），离线需另购，不纳入。
-- **单区域覆盖**：`region.pmtiles`（本地矢量底图）与 `pack.json`（路网）**共用同一 bbox**，故**区域框外失效**——本地底图空白、规划不出路线（仅 §7.5 在线栅格可用）。**DEM 已解除**：地形不再需要预切片，改由后端 `GET /api/dem/{z}/{x}/{y}` **惰性代理**（本地 raw `tmp/terrain_zxy` → 512MB 有界 LRU 磁盘缓存 → 在线 AWS Terrarium → 离线平地兜底），**全球覆盖、看过即落盘离线**；前端 2D 山影与 3D(`setTerrain`) 共用 `dem3d` 源。**矢量底图已部分解除**：多区域并集 + 低档持久 + 出框静默补切（本地 PBF 覆盖时）/提示下载（无 PBF）见 §7.2。**仅路网包仍为单区域**。剩余待办见 §11。
+- **单区域覆盖**：`region.pmtiles`（本地矢量底图）与 `pack.json`（路网）**共用同一 bbox**，故**区域框外失效**——本地底图空白、规划不出路线（仅 §7.5 在线栅格可用）。**DEM 已解除**：地形不再需要预切片，改由后端 `GET /api/dem/{z}/{x}/{y}` **惰性代理**（本地 raw `tmp/terrain_zxy` → 512MB 有界 LRU 磁盘缓存 → 在线 AWS Terrarium → 离线平地兜底），**全球覆盖、看过即落盘离线**；前端 2D 山影与 3D(`setTerrain`) 共用 `dem3d` 源。**矢量底图已部分解除**：多区域并集 + 低档持久 + 出框静默补切（本地 PBF 覆盖时）；无本地 PBF → 只提示去**设置页手动下载**（`/api/pbf/*`，运行期不再自动下载）见 §7.2。**仅路网包仍为单区域**。剩余待办见 §11。
 
 ## 8. 轨迹
 
@@ -201,6 +206,6 @@ travel_data/
 - 全文搜索：M1 用 SQL LIKE，M2 升级 SQLite FTS5 + jieba 中文分词。**PBF 地名索引（§7 三产物）M3 先用内存形态（启动时由 PBF 重建，不单独引入 FTS5），等本条全文搜索升级到 FTS5+jieba 时一并迁移过去**——不因地名搜索单独为新栈引入 SQLite FTS5。
 - 待评估：Tailscale 远程同步、本地模型解析开关、增量合并导入（zip 增量 upsert + 媒体哈希去重）。
 - 路书后置项（ADR-0008）：DEM 爬升/海拔剖面、细粒权重 GUI、社区绿道补充路网包、切换 Valhalla、路书并入 trip/visit 结账流程。（区域路网包构建工具已实现：`scripts/build-routing-pack.sh`，构建时配置 --pbf/--out 后放数据根 routing/pack.json。）
-- **已知缺陷（底图与 DEM 已解，仅剩路网）**。M5 曾发现 `terrain.pmtiles`（DEM/山影）、`region.pmtiles`（本地矢量底图）与路由包 `pack.json` **共用同一 bbox**、出框即无。**现况**：**DEM 已解**——后端 `GET /api/dem/{z}/{x}/{y}` 惰性代理 + 512MB 有界 LRU 缓存（本地 raw → 缓存 → 在线 Terrarium → 离线平地兜底），全球覆盖、用过即离线，**前端 2D 山影与真 3D(`setTerrain`) 共用 `dem3d` 源**（见 §7.5/§7.6）；**矢量底图已解**——多区域并集（低档省 z0–10 持久 + 高档 0.5° 格 z11–16 会话临时 + `/api/tiles/*` bbox 并集路由，出框静默补切/提示下载）。**仅剩后置项**：① 路网包跨区域切换（`Archive.region_id` 与 `regions/<id>/` 已预留布局，但 `pack.json` 仍单区域）；② 预切片（走廊分档 + 航向预切，减少空白等待，单排期）。**语义**：DEM 侧「走廊外离线算坡度」仍未做——`slope.py`/海拔剖面只读本地 raw `tmp/terrain_zxy`，3D 的 `dem_cache` 不参与坡度（后续可把 `dem_cache` 并入 slope 查找顺序）。
+- **已知缺陷（底图与 DEM 已解，仅剩路网）**。M5 曾发现 `terrain.pmtiles`（DEM/山影）、`region.pmtiles`（本地矢量底图）与路由包 `pack.json` **共用同一 bbox**、出框即无。**现况**：**DEM 已解**——后端 `GET /api/dem/{z}/{x}/{y}` 惰性代理 + 512MB 有界 LRU 缓存（本地 raw → 缓存 → 在线 Terrarium → 离线平地兜底），全球覆盖、用过即离线，**前端 2D 山影与真 3D(`setTerrain`) 共用 `dem3d` 源**（见 §7.5/§7.6）；**矢量底图已解**——多区域并集（低档省 z0–10 持久 + 高档 0.5° 格 z11–16 会话临时 + `/api/tiles/*` bbox 并集路由，出框静默补切/无 PBF 提示去设置手动下载）。**仅剩后置项**：① 路网包跨区域切换（`Archive.region_id` 与 `regions/<id>/` 已预留布局，但 `pack.json` 仍单区域）；② 预切片（走廊分档 + 航向预切，减少空白等待，单排期）。**语义**：DEM 侧「走廊外离线算坡度」仍未做——`slope.py`/海拔剖面只读本地 raw `tmp/terrain_zxy`，3D 的 `dem_cache` 不参与坡度（后续可把 `dem_cache` 并入 slope 查找顺序）。
 - 环线后置项：**绿道多环列表**（小/中/大环做成一张卡列表，锚点附近按层级枚举——届时才值得一次性的图预处理/面遍历，MVP 的"单锚点多源 BFS 分层收割"已够用）；**环湖/沿水域面成环**（需额外水域 polygon 数据 + 沿边路由，C 档）；任意点"按目标里程自动造环"（B 档，依赖里程输入、MVP 明确不做）。
 - **明确不做**：**在线**地理编码 / POI 搜索（「输入店名 → 分店列表」需注册开发者账号 + 外发查询词，不合 §1/§9 的无账号关联外发铁律）。**离线等价替代**：M3 起，规划区域的 PBF 自带几十万 `name=` 标签，建本地内存地名索引即可"输入地名 → 坐标"，零联网、零外发、零账号（机制见 §7 三产物：build_index → 内存索引）；坐标来源仍保留三级兜底——照片 EXIF GPS → 地图点选/地名索引匹配 → 留空坐标态（见 [import-draft.md](import-draft.md) §3）。

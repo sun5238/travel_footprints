@@ -212,10 +212,41 @@ class TilePlanIn(BaseModel):
 
 
 class TileEnsureIn(BaseModel):
-    """底图按需补切：``allow_download=False`` 只用本地 PBF（缺则标 needs_download）。"""
+    """底图按需补切：只用**本地** PBF 静默切（无本地 PBF → 返回 ``no_pbf`` 引导去设置）。
+
+    ``allow_download`` 已弃用（下载只能在 ``/api/pbf/download`` 手动触发），保留字段仅为兼容。
+    """
 
     bbox: list[float]
     allow_download: bool = False
+
+
+class PbfResolveIn(BaseModel):
+    """PBF 解析：给地名（如"成都"）或 bbox（s,w,n,e），查目标 extract 与本地是否已有。"""
+
+    query: str | None = None
+    bbox: list[float] | None = None
+
+
+class PbfDownloadIn(BaseModel):
+    """PBF 下载（**新区域**）：地名或 bbox；``slice``=下载后补切底图。本地已覆盖 → 400（改用更新）。"""
+
+    query: str | None = None
+    bbox: list[float] | None = None
+    slice: bool = True
+
+
+class PbfUpdateIn(BaseModel):
+    """PBF 更新（**已下载的文件**）：按 ``rel_path`` 定位并覆盖重下；``slice``=顺带重切底图。"""
+
+    rel_path: str
+    slice: bool = False
+
+
+class PbfDeleteIn(BaseModel):
+    """删除本地 PBF：``rel_path`` 为数据根内相对路径（如 ``pbf/asia/china/sichuan-261006.osm.pbf``）。"""
+
+    rel_path: str
 
 
 class ParseIn(BaseModel):

@@ -838,6 +838,61 @@ export function boundsWithinUnion(bounds, unionBounds) {
   return s >= us && w >= uw && n <= un && e <= ue;
 }
 
+// 与 bounds 相交的 region 里，最大的 maxzoom（无相交 region → -1）。
+// coverage.regions 每条形如 {bbox:[s,w,n,e], maxzoom}（见 /api/tiles/coverage）。
+export function coveredMaxzoom(regions, bounds) {
+  const b = _bbox4(bounds);
+  if (!b || !Array.isArray(regions) || !regions.length) return -1;
+  const [s, w, n, e] = b;
+  let mz = -1;
+  for (const r of regions) {
+    const rb = _bbox4(r && r.bbox);
+    if (!rb) continue;
+    const [rs, rw, rn, re] = rb;
+    if (s > rn || n < rs || w > re || e < rw) continue; // 不相交
+    const rmax = r && typeof r.maxzoom === "number" ? r.maxzoom : -1;
+    if (rmax > mz) mz = rmax;
+  }
+  return mz;
+}
+
+// 视口是否已被"并集 + zoom"覆盖：空间落在并集内，且当前 zoom ≤ 该处已切到的 maxzoom。
+// → 覆盖则无需补切；框内但 zoom 超过已切档（如框内 z15 但只切到 z14）仍需补切。
+export function tilesCovered(bounds, zoom, coverage) {
+  if (!coverage) return false;
+  if (!boundsWithinUnion(bounds, coverage.bounds)) return false;
+  const mz = coveredMaxzoom(coverage.regions || [], bounds);
+  return mz >= 0 && Number(zoom) <= mz;
+}
+
+// ---- 记住上次选中的城市（仅路书编辑器；看板不参与） ----
+// 简化版：只记**城市**（名 + 中心坐标），重进编辑器时把地图中心放到该城市，
+// 不恢复上次平移/缩放后的镜头——实现更简单，也符合"用城市中心地图"的预期。
+
+export const DEFAULT_CITY = "北京";
+export const DEFAULT_CITY_CENTER = { lng: 116.4, lat: 39.9 };
+
+// 首次（无记录）默认城市：首都北京。
+export function defaultLastCity() {
+  return { name: DEFAULT_CITY, lng: DEFAULT_CITY_CENTER.lng, lat: DEFAULT_CITY_CENTER.lat };
+}
+
+// localStorage JSON → {name, lng, lat}；缺失/损坏/名或坐标非法 → null（调用方回默认）。
+export function parseLastCity(raw) {
+  if (!raw) return null;
+  let o;
+  try {
+    o = typeof raw === "string" ? JSON.parse(raw) : raw;
+  } catch (_e) {
+    return null;
+  }
+  const name = typeof (o && o.name) === "string" ? o.name.trim() : "";
+  const lng = Number(o && o.lng);
+  const lat = Number(o && o.lat);
+  if (!name || !Number.isFinite(lng) || !Number.isFinite(lat)) return null;
+  return { name, lng, lat };
+}
+
 // 一条线的坐标 [[lng,lat],...] → bbox [south,west,north,east]；点不足 2 或无有效点 → null。
 // 供 DEM 预取（POST /api/dem/prefetch 的 bbox）复用。
 export function bboxOfLine(coords) {

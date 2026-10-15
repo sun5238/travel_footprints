@@ -7,7 +7,10 @@ import {
   bboxOfLine,
   boundsOverlapUnion,
   boundsWithinUnion,
+  coveredMaxzoom,
   cumulativeKm,
+  DEFAULT_CITY,
+  defaultLastCity,
   emptyEditorState,
   editorReducer,
   gridCellsOf,
@@ -17,12 +20,14 @@ import {
   matchPlaceName,
   modeLabel,
   normalizePoints,
+  parseLastCity,
   pointsToPayload,
   shouldRefreshPointName,
   sliceLineByKm,
   smoothPathD,
   splitCandidatesByCommon,
   stopLabel,
+  tilesCovered,
 } from "../../frontend/logic_routebook.js";
 
 const PTS = [
@@ -924,4 +929,52 @@ test("bboxOfLine 点不足/非法 → null", () => {
   assert.equal(bboxOfLine([[104, 30]]), null);
   assert.equal(bboxOfLine(null), null);
   assert.equal(bboxOfLine([[NaN, 30], ["x", 31]]), null); // 全部非法
+});
+
+// ---- zoom 感知覆盖判定（tilesCovered / coveredMaxzoom）----
+
+const COV = {
+  bounds: [30.0, 103.5, 31.0, 104.5],
+  regions: [
+    { bbox: [30.1, 103.4, 31.4, 104.8], maxzoom: 14 }, // legacy
+    { bbox: [30.0, 104.0, 30.5, 104.5], maxzoom: 16 }, // 一个 0.5° 高档格
+  ],
+};
+
+test("coveredMaxzoom 取相交 region 的最大 maxzoom；不相交 → -1", () => {
+  assert.equal(coveredMaxzoom(COV.regions, [30.6, 104.1, 30.7, 104.2]), 14);
+  assert.equal(coveredMaxzoom(COV.regions, [30.2, 104.1, 30.3, 104.2]), 16); // 落在高档格
+  assert.equal(coveredMaxzoom(COV.regions, [10.0, 10.0, 10.1, 10.1]), -1);
+  assert.equal(coveredMaxzoom([], COV.bounds), -1);
+  assert.equal(coveredMaxzoom(null, COV.bounds), -1);
+});
+
+test("tilesCovered：框内且 zoom ≤ 已切档 → 覆盖；超档/出框 → 不覆盖", () => {
+  // 框内、z14 → 已切到 14，覆盖
+  assert.equal(tilesCovered({ south: 30.6, west: 104.1, north: 30.7, east: 104.2 }, 14, COV), true);
+  // 框内、z15 但只切到 14 → 不覆盖（需补切）
+  assert.equal(tilesCovered({ south: 30.6, west: 104.1, north: 30.7, east: 104.2 }, 15, COV), false);
+  // 高档格内 z16 → 覆盖
+  assert.equal(tilesCovered({ south: 30.2, west: 104.1, north: 30.3, east: 104.2 }, 16, COV), true);
+  // 出框（黑龙滩下方 s<30）→ 不覆盖
+  assert.equal(tilesCovered({ south: 29.9, west: 104.0, north: 30.0, east: 104.2 }, 12, COV), false);
+  assert.equal(tilesCovered({ south: 30.6, west: 104.1, north: 30.7, east: 104.2 }, 12, null), false);
+});
+
+// ---- 记住上次选中的城市（仅编辑器，不记镜头）----
+
+test("defaultLastCity 为首都北京", () => {
+  assert.deepEqual(defaultLastCity(), { name: "北京", lng: 116.4, lat: 39.9 });
+  assert.equal(DEFAULT_CITY, "北京");
+});
+
+test("parseLastCity 容错：合法解析 / 缺失损坏非法 → null", () => {
+  assert.deepEqual(parseLastCity('{"name":"成都","lng":104.06,"lat":30.67}'), { name: "成都", lng: 104.06, lat: 30.67 });
+  assert.deepEqual(parseLastCity({ name: " 北京 ", lng: 116.4, lat: 39.9 }), { name: "北京", lng: 116.4, lat: 39.9 });
+  assert.equal(parseLastCity(null), null);
+  assert.equal(parseLastCity(""), null);
+  assert.equal(parseLastCity("{bad json"), null);
+  assert.equal(parseLastCity('{"name":"成都","lng":104.06}'), null); // 缺 lat
+  assert.equal(parseLastCity('{"lng":104,"lat":30}'), null); // 缺 name
+  assert.equal(parseLastCity('{"name":" ","lng":104,"lat":30}'), null); // 空名
 });

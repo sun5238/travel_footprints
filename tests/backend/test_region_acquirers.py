@@ -9,6 +9,7 @@ from __future__ import annotations
 import pytest
 
 import travel.region_acquirers as ra
+from travel import tilemanifest as tm
 from travel.routing import RouteEdge, RoutingGraph
 
 from pmtiles.writer import Writer
@@ -73,12 +74,11 @@ def test_geofabrik_first_then_overpass_fallback(tmp_path, monkeypatch):
 
 
 def test_geofabrik_builds_pack_when_available(tmp_path, monkeypatch, fake_slice):
-    # PBF 优先：Geofabrik 下载（打桩 write dummy）→ pbf_to_graph 打桩小图 → 建包 + 补切底图
-    from travel.packbuild import pbf_to_graph as real_pbf
+    # 本地已有覆盖该区域的 PBF（按 header bbox 找，认范围不认名）→ 建路网包 + 补切底图；**不下载**
+    from pbf_fixture import mk_osm_pbf
 
-    def fake_download(dest, url, progress=None):
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(b"dummy-pbf")
+    downloaded: list = []
+    monkeypatch.setattr(ra, "_http_download", lambda *a, **k: downloaded.append(a))
 
     def fake_pbf(path, bbox=None):
         g = RoutingGraph()
@@ -88,23 +88,28 @@ def test_geofabrik_builds_pack_when_available(tmp_path, monkeypatch, fake_slice)
         g.add_edge(2, RouteEdge(1, 1000, "cycleway"))
         return g
 
-    monkeypatch.setattr(ra, "_http_download", fake_download)
     monkeypatch.setattr("travel.packbuild.pbf_to_graph", fake_pbf)
-    spec = ra.RegionSpec(
-        city_id="c1",
-        city_name="成都",
-        lat=30.6,
-        lng=104.0,
-        geofabrik_url="https://download.geofabrik.de/asia/china/sichuan-latest.osm.pbf",
-    )
+    # 异名 + 嵌套目录的本地 PBF，header 覆盖四川（含成都 city_bbox）
+    mk_osm_pbf(tmp_path / "pbf" / "asia" / "china" / "sichuan-261006.osm.pbf", (26.04, 97.31, 34.33, 108.55))
+    spec = ra.RegionSpec(city_id="c1", city_name="成都", lat=30.6, lng=104.0)
     products = ra.acquire_region(spec, tmp_path)
     assert products.source == "geofabrik"  # 走 PBF 源，不落到 Overpass
     assert products.pack_path is not None and products.pack_path.exists()
     assert products.pack_path.parent.name == "c1"
-    # 本地 PBF 在 → 顺带补切低档 + 高档格（打桩），tiles_path 就绪
     assert products.tiles_path is not None
     assert products.tiles_error is None
     assert (tmp_path / "regions" / "sichuan_low.pmtiles").exists()
+    assert downloaded == []  # 绝不自动下载
+
+
+def test_geofabrik_raises_when_no_local_pbf(tmp_path, monkeypatch):
+    """无本地 PBF → RegionUnavailable（提示去设置下载），不下载。"""
+    downloaded: list = []
+    monkeypatch.setattr(ra, "_http_download", lambda *a, **k: downloaded.append(a))
+    spec = ra.RegionSpec(city_id="c1", city_name="成都", lat=30.6, lng=104.0)
+    with pytest.raises(ra.RegionUnavailable, match="设置"):
+        ra.GeofabrikPbfSource().ensure_region(spec, tmp_path)
+    assert downloaded == []
 
 
 def test_geofabrik_index_spatial_resolve(monkeypatch):
@@ -195,7 +200,7 @@ def test_ensure_vector_tiles_low_and_high(tmp_path, fake_slice):
     assert tiles_path == tmp_path / "tmp" / "tiles_hi"
     # 低档落盘 + 登记
     assert (tmp_path / "regions" / "sichuan_low.pmtiles").exists()
-    regions = ra.ts.load_manifest(tmp_path)
+    regions = tm.load_manifest(tmp_path)
     assert [r["id"] for r in regions] == ["sichuan"]
     # 高档：bbox 吸附到的 4 个格都切了，且 bbox 用 tilemaker 口径 (minlon,minlat,maxlon,maxlat)
     low_calls = [c for c in fake_slice if c["maxzoom"] == 10]

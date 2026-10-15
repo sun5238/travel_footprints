@@ -503,6 +503,31 @@ label {
   padding: 14px;
 }
 
+/* 离线地图数据（PBF）：列表行 + 下载进度条 */
+.pbf-row {
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  margin-bottom: 8px;
+  background: var(--panel);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pbf-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.pbf-progress progress {
+  flex: 1 1 auto;
+  height: 8px;
+  accent-color: var(--accent);
+}
+
 .row-actions {
   margin-left: auto;
   display: flex;

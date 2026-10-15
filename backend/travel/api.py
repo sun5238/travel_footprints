@@ -9,10 +9,13 @@ from typing import Any
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse
+from starlette.concurrency import run_in_threadpool
 
 from . import dem as dem
+from . import pbfstore as pbfstore
 from . import tilebuild as tilebuild
 from . import tileserver as tileserver
+from .city_coords import lookup as city_lookup
 from .config import DEFAULT_TIMEZONE
 from .geocode import geocode as geocode_online
 from .parser import parse_text
@@ -30,6 +33,10 @@ from .schemas import (
     LegPatch,
     MediaBatchIn,
     ParseIn,
+    PbfDeleteIn,
+    PbfDownloadIn,
+    PbfResolveIn,
+    PbfUpdateIn,
     PlaceIn,
     PlacePatch,
     RegionEnsureIn,
@@ -676,57 +683,25 @@ def _release_cells(cells: list[str]) -> None:
             _TILES_INFLIGHT.pop(c, None)
 
 
-def _resolve_pbf(root: Path, bbox: tuple[float, float, float, float]) -> tuple[str | None, Path | None]:
-    """按 bbox 中心解析 Geofabrik extract；返回 (url, 本地 pbf 路径)。"""
-    props = resolve_extract((bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2)
-    url = ((props or {}).get("urls") or {}).get("pbf")
-    if not url:
-        return None, None
-    url_path = url.split("//", 1)[-1]
-    return url, root / "pbf" / url_path.lstrip("/")
+# 无本地 PBF 时统一的用户提示（前端据此 toast 引导去设置下载）
+NO_PBF_MSG = "本地无该区域底图数据，请在「设置 → 离线地图数据」下载对应省份 PBF"
 
 
 def _tiles_job_worker(
-    job_id: str, root: Path, bbox: tuple[float, float, float, float], cells: list[str], allow_download: bool
+    job_id: str, root: Path, bbox: tuple[float, float, float, float], cells: list[str]
 ) -> None:
     def progress(msg: str, frac: float) -> None:
         _tiles_job_set(job_id, message=msg, progress=frac)
 
     try:
-        url, pbf = _resolve_pbf(root, bbox)
+        # 只用本地 PBF（按 header bbox 找，认范围不认文件名）；**不下载**
+        pbf = pbfstore.find_for_bbox(root, bbox)
         if pbf is None:
-            _tiles_job_set(job_id, state="failed", message="无法解析该区域的 PBF extract（索引不可达）")
+            _tiles_job_set(job_id, state="no_pbf", message=NO_PBF_MSG, progress=0.0)
             return
-        if not pbf.exists():
-            if not allow_download:
-                _tiles_job_set(
-                    job_id,
-                    state="needs_download",
-                    message="本地无该区域底图数据，需下载",
-                    pbf_url=url,
-                    progress=0.0,
-                )
-                return
-            progress("下载区域 PBF…", 0.1)
-            _http_download(pbf, url, progress)
-        # 低档缺则顺带切（持久）
-        province = tilebuild._province_from_pbf(pbf)
-        low = root / "regions" / f"{province}_low.pmtiles"
-        if not low.exists():
-            progress("切省低档（z0–10）…", 0.4)
-            tilebuild.slice_pbf(pbf, low, bbox=None, maxzoom=tilebuild.LOW_MAXZOOM)
-            tilebuild._make_low_manifest_entry(root, low, pbf, "cycling", tilebuild.LOW_MAXZOOM)
-        n = len(cells)
-        for i, cell in enumerate(cells):
-            target = root / "tmp" / "tiles_hi" / f"{cell}.pmtiles"
-            if not target.exists():
-                progress(f"切 {cell}（z11–16）…", 0.5 + 0.5 * i / max(1, n))
-                s, w, nt, e = tilebuild.cell_bounds(cell)
-                tilebuild.slice_pbf(pbf, target, bbox=(w, s, e, nt), maxzoom=tilebuild.HIGH_MAXZOOM)
-            tileserver.record_temp_use(cell)
-        tileserver.enforce_temp_cap(root, keep_cells=set(cells))
+        tilebuild.slice_low_and_high(root, pbf, cells, progress=progress)
         _tiles_job_set(job_id, state="done", message="底图就绪", progress=1.0)
-    except Exception as exc:  # 切片/下载异常均非致命（底图留白可重试）
+    except Exception as exc:  # 切片异常非致命（底图留白可重试）
         _tiles_job_set(job_id, state="failed", message=f"底图切片失败: {exc}")
     finally:
         _release_cells(cells)
@@ -740,7 +715,7 @@ def tiles_coverage(request: Request) -> dict[str, object]:
 
 @router.post("/tiles/plan")
 def tiles_plan(payload: TilePlanIn, request: Request) -> dict[str, object]:
-    """底图只读规划：该 bbox 是否已覆盖、缺不缺本地 PBF、会切哪些格。"""
+    """底图只读规划（**不联网**）：该 bbox 是否已覆盖、本地有没有覆盖它的 PBF、会切哪些格。"""
     root = _archive(request).root
     if payload.bbox is None:
         return {
@@ -751,31 +726,30 @@ def tiles_plan(payload: TilePlanIn, request: Request) -> dict[str, object]:
     cov = tileserver.read_coverage(root)
     ub = cov.get("bounds")
     covered = bool(ub and _bbox_contains(ub, bbox))
-    props = resolve_extract((bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2)
-    url = ((props or {}).get("urls") or {}).get("pbf")
-    pbf_present = False
-    if url:
-        pbf = root / "pbf" / url.split("//", 1)[-1].lstrip("/")
-        pbf_present = pbf.exists()
-    est_bytes = (props or {}).get("size")
+    pbf_present = pbfstore.find_for_bbox(root, bbox) is not None
     return {
         "covered": covered,
         "pbf_present": pbf_present,
         "covered_by_existing_pbf": pbf_present,
-        "pbf_url": url,
-        "est_bytes": est_bytes,
+        "pbf_url": None,
+        "est_bytes": None,
         "cells": tilebuild.cells_of_bbox(bbox),
     }
 
 
 @router.post("/tiles/ensure")
 def tiles_ensure(payload: TileEnsureIn, request: Request) -> dict[str, object]:
-    """底图按需补切（异步任务）。本地 PBF 覆盖 → 静默切；缺 PBF 且 allow_download=false → needs_download。"""
+    """底图按需补切（异步任务）：用**本地** PBF 静默切低档+高档格；无本地 PBF → ``no_pbf``。
+
+    ``payload.allow_download`` 已弃用（下载只能在 ``/api/pbf/download`` 手动触发），保留字段仅为兼容。
+    """
     root = _archive(request).root
     if len(payload.bbox) < 4:
         raise _bad(ValueError("bbox 需 4 个数：south,west,north,east"))
     bbox = tuple(float(v) for v in payload.bbox[:4])
     cells = tilebuild.cells_of_bbox(bbox)
+    if pbfstore.find_for_bbox(root, bbox) is None:  # 无本地 PBF → 不排队、直接引导去设置
+        return {"job_id": None, "cells": cells, "deduped": False, "state": "no_pbf", "message": NO_PBF_MSG}
     job_id = uuid.uuid4().hex[:12]
     claimed, existing = _claim_cells(cells, job_id)
     if not claimed:  # 该区域已有在途任务 → 只订阅，不重复切
@@ -784,7 +758,7 @@ def tiles_ensure(payload: TileEnsureIn, request: Request) -> dict[str, object]:
         _REGION_JOBS[job_id] = {"state": "running", "message": "排队…", "progress": 0.0}
     threading.Thread(
         target=_tiles_job_worker,
-        args=(job_id, root, bbox, claimed, payload.allow_download),
+        args=(job_id, root, bbox, claimed),
         daemon=True,
     ).start()
     return {"job_id": job_id, "cells": cells, "deduped": False}
@@ -802,6 +776,187 @@ def tiles_ensure_status(job_id: str, request: Request) -> dict[str, object]:
         "progress": job.get("progress") or 0.0,
         "pbf_url": job.get("pbf_url"),
     }
+
+
+# ---- PBF 管理：本地清单 / 解析 / 手动下载 / 删除（**下载的唯一入口**） ----
+# 与 /tiles/ensure 明显不同：这里允许联网（下载），但只能由用户在设置页显式触发。
+
+def _props_bbox(props: dict[str, Any] | None) -> tuple[float, float, float, float] | None:
+    """Geofabrik extract properties.bbox（[minlon,minlat,maxlon,maxlat]）→ (s,w,n,e)。"""
+    bb = (props or {}).get("bbox")
+    if bb and len(bb) >= 4:
+        return (float(bb[1]), float(bb[0]), float(bb[3]), float(bb[2]))
+    return None
+
+
+async def _pbf_resolve_target(
+    query: str | None, bbox: list[float] | None
+) -> tuple[dict[str, Any] | None, tuple[float, float, float, float] | None]:
+    """(地名 | bbox) → (extract properties, bbox(s,w,n,e))；解析不出 → (None, None)。
+
+    地名：先查**离线**城市表（``city_coords``），未命中再走在线 geocode；索引查询放到线程池，
+    不阻塞事件循环。
+    """
+    center: tuple[float, float] | None = None
+    if query and query.strip():
+        hit = city_lookup(query.strip())
+        center = hit  # 离线命中（如"成都"）→ 不联网
+        if center is None:
+            try:
+                res = await geocode_online(query)
+            except Exception:
+                res = []
+            if res:
+                center = (float(res[0]["lat"]), float(res[0]["lng"]))
+    elif bbox and len(bbox) >= 4:
+        s, w, n, e = (float(v) for v in bbox[:4])
+        center = ((s + n) / 2, (w + e) / 2)
+    if center is None:
+        return None, None
+    props = await run_in_threadpool(resolve_extract, center[0], center[1])
+    if not props:
+        return None, None
+    bb = _props_bbox(props) or (center[0], center[1], center[0], center[1])
+    return props, bb
+
+
+def _pbf_download_worker(
+    job_id: str,
+    root: Path,
+    url: str,
+    pbf_path: Path,
+    bbox: tuple[float, float, float, float] | None,
+    do_slice: bool,
+    cells: list[str],
+    overwrite: bool = False,
+) -> None:
+    def progress(msg: str, frac: float) -> None:
+        _tiles_job_set(job_id, message=msg, progress=frac)
+
+    try:
+        if pbf_path.exists() and not overwrite:
+            progress("本地已有该 PBF，跳过下载", 0.35)
+        else:
+            progress("下载 PBF…", 0.02)
+            _http_download(pbf_path, url, lambda m, f: progress(m, 0.05 + 0.75 * f))
+        if do_slice and bbox:
+            tilebuild.slice_low_and_high(
+                root, pbf_path, cells, progress=lambda m, f: progress(m, 0.82 + 0.18 * f)
+            )
+        _tiles_job_set(job_id, state="done", message="PBF 就绪", progress=1.0)
+    except Exception as exc:
+        _tiles_job_set(job_id, state="failed", message=f"PBF 下载/切片失败: {exc}")
+
+
+def _spawn_pbf_job(
+    root: Path,
+    url: str,
+    pbf_path: Path,
+    bbox: tuple[float, float, float, float] | None,
+    do_slice: bool,
+    cells: list[str],
+    overwrite: bool = False,
+) -> dict[str, object]:
+    """起一个 PBF 下载任务，返回 ``{job_id}``；进度查 ``GET /api/pbf/job/{job_id}``。"""
+    job_id = uuid.uuid4().hex[:12]
+    with _REGION_JOBS_LOCK:
+        _REGION_JOBS[job_id] = {"state": "running", "message": "排队…", "progress": 0.0}
+    threading.Thread(
+        target=_pbf_download_worker,
+        args=(job_id, root, url, pbf_path, bbox, do_slice, cells, overwrite),
+        daemon=True,
+    ).start()
+    return {"job_id": job_id}
+
+
+@router.get("/pbf")
+def pbf_list(request: Request) -> dict[str, object]:
+    """本地 PBF 清单（扫 ``<root>/pbf/**``，按 header bbox 记录，文件名不参与识别）。"""
+    root = _archive(request).root
+    return {"items": pbfstore.list_local(root), "root": str(root)}
+
+
+@router.post("/pbf/resolve")
+async def pbf_resolve(payload: PbfResolveIn, request: Request) -> dict[str, object]:
+    """(地名 | bbox) → 目标 extract 信息（联网：地名→坐标 + Geofabrik 索引）。供设置页预览/取大小。"""
+    root = _archive(request).root
+    props, bb = await _pbf_resolve_target(payload.query, payload.bbox)
+    if not props:
+        raise _bad(ValueError("无法解析该区域（地名未匹配或 Geofabrik 索引不可达）"))
+    local = pbfstore.find_for_bbox(root, bb) if bb else None
+    return {
+        "region": {
+            "id": props.get("id"),
+            "name": props.get("name") or props.get("id"),
+            "bbox": list(bb) if bb else None,
+        },
+        "pbf_url": (props.get("urls") or {}).get("pbf"),
+        "size_bytes": props.get("size"),
+        "local_present": local is not None,
+        "local_path": str(local.relative_to(root)) if local else None,
+    }
+
+
+@router.post("/pbf/download")
+async def pbf_download(payload: PbfDownloadIn, request: Request) -> dict[str, object]:
+    """**下载（新区域）**：解析 → 下载 →（可选）切底图。
+
+    本地已覆盖该区域 → 400（请改用 ``POST /pbf/update`` 更新已有文件）。
+    """
+    root = _archive(request).root
+    props, bb = await _pbf_resolve_target(payload.query, payload.bbox)
+    if not props:
+        raise _bad(ValueError("无法解析该区域（地名未匹配或 Geofabrik 索引不可达）"))
+    url = (props.get("urls") or {}).get("pbf")
+    if not url:
+        raise _bad(ValueError("该区域无可用 PBF 下载地址"))
+    if bb and pbfstore.find_for_bbox(root, bb) is not None:
+        raise _bad(ValueError("本地已有该区域 PBF，请在列表中使用「更新」"))
+    pbf_path = root / "pbf" / url.split("//", 1)[-1].lstrip("/")
+    cells = tilebuild.cells_of_bbox(bb) if bb else []
+    return _spawn_pbf_job(root, url, pbf_path, bb, bool(payload.slice and bb), cells)
+
+
+@router.post("/pbf/update")
+async def pbf_update(payload: PbfUpdateIn, request: Request) -> dict[str, object]:
+    """**更新（已下载的 PBF）**：按该文件 header bbox 重新解析来源，**覆盖**下载回同一路径。"""
+    root = _archive(request).root
+    src = (root / payload.rel_path).resolve()
+    if not src.is_relative_to(root.resolve()) or src.suffix != ".pbf" or not src.is_file():
+        raise _bad(ValueError(f"非法 PBF 路径: {payload.rel_path}"))
+    bb = pbfstore.read_pbf_bbox(src)
+    if bb is None:
+        raise _bad(ValueError("该 PBF 无 header bbox，无法定位下载来源"))
+    center = ((bb[0] + bb[2]) / 2, (bb[1] + bb[3]) / 2)
+    props = await run_in_threadpool(resolve_extract, center[0], center[1])
+    url = ((props or {}).get("urls") or {}).get("pbf")
+    if not url:
+        raise _bad(ValueError("无法解析该 PBF 的下载来源（索引不可达或该区域无 extract）"))
+    cells = tilebuild.cells_of_bbox(bb) if payload.slice else []
+    return _spawn_pbf_job(root, url, src, bb, bool(payload.slice), cells, overwrite=True)
+
+
+@router.get("/pbf/job/{job_id}")
+def pbf_job_status(job_id: str, request: Request) -> dict[str, object]:
+    with _REGION_JOBS_LOCK:
+        job = _REGION_JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return {
+        "state": job["state"],
+        "message": job.get("message") or "",
+        "progress": job.get("progress") or 0.0,
+    }
+
+
+@router.delete("/pbf")
+def pbf_delete(payload: PbfDeleteIn, request: Request) -> dict[str, object]:
+    """删除数据根内单个本地 PBF。"""
+    try:
+        pbfstore.delete(_archive(request).root, payload.rel_path)
+    except ValueError as exc:
+        raise _bad(exc) from exc
+    return {"deleted": True}
 
 
 @router.get("/tiles/{z}/{x}/{y}")

@@ -264,6 +264,18 @@ function makeBaseStyle(bgLayerId = "bg") {
         maxzoom: 16,
         attribution: "© OpenStreetMap contributors",
       },
+      dem3d: {
+        // DEM：后端惰性代理 + 有界 LRU 缓存（在线看哪儿取哪儿，看过自动离线）。
+        // 2D 山影(hillshade) 与 3D 地形(setTerrain) 共用此源；raw terrarium（放大交给运行期）。
+        // ~90m（z≤11，省流量）；缩小到 z<8 时前端守卫会关掉 3D，避免拉全省/全国。
+        type: "raster-dem",
+        tiles: ["/api/dem/{z}/{x}/{y}"],
+        tileSize: 256,
+        encoding: "terrarium",
+        minzoom: 8,
+        maxzoom: 11,
+        attribution: "AWS Terrain Tiles",
+      },
     },
     layers,
   };

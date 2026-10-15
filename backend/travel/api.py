@@ -10,6 +10,7 @@ from typing import Any
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse
 
+from . import dem as dem
 from . import tilebuild as tilebuild
 from . import tileserver as tileserver
 from .config import DEFAULT_TIMEZONE
@@ -24,6 +25,7 @@ from .region_acquirers import (
 )
 from .schemas import (
     CityIn,
+    DemPrefetchIn,
     LegIn,
     LegPatch,
     MediaBatchIn,
@@ -822,6 +824,108 @@ def serve_region_tile(z: int, x: int, y: int, request: Request) -> Response:
         media_type="application/vnd.mapbox-vector-tile",
         headers={"Cache-Control": "max-age=86400"},
     )
+
+
+# ---- DEM 瓦片：惰性代理 + 有界 LRU 缓存（3D 地形 / 2D 山影共用） ----
+@router.get("/dem/{z}/{x}/{y}")
+def serve_dem_tile(z: int, x: int, y: int, request: Request) -> Response:
+    """DEM 瓦片（terrarium，raw）。本地 raw → 缓存 → 在线。
+
+    坐标非法 → 400；超出上游 zoom（z>15）→ 204；命中 → PNG（浏览器缓存 1 天）；
+    离线且无缓存 → 平地占位 PNG（``DEM_FLAT_FALLBACK=0`` 时退回 204，避免 MapLibre
+    raster-dem 对空 204 逐片报错刷屏）。
+    """
+    if z < 0 or z > 30:
+        raise _bad(ValueError("非法 zoom"))
+    n = 1 << z
+    if not (0 <= x < n and 0 <= y < n):
+        raise _bad(ValueError("非法瓦片坐标"))
+    root = _archive(request).root
+    if z > dem.DEM_UPSTREAM_MAX_ZOOM:
+        return Response(status_code=204)
+    data = dem.resolve_tile(root, z, x, y)
+    if data is None:
+        if dem.flat_fallback_enabled():
+            return Response(
+                dem.flat_tile_png(),
+                media_type="image/png",
+                headers={"Cache-Control": "no-store"},
+            )
+        return Response(status_code=204)
+    return Response(data, media_type="image/png", headers={"Cache-Control": "max-age=86400"})
+
+
+_DEM_PREFETCH_INFLIGHT: set[str] = set()
+_DEM_PREFETCH_LOCK = threading.Lock()
+
+
+def _dem_key(bbox: tuple[float, ...]) -> str:
+    return ",".join(f"{v:.3f}" for v in bbox[:4])
+
+
+def _dem_prefetch_worker(
+    job_id: str, root: Path, bbox: tuple[float, float, float, float], minzoom: int, maxzoom: int
+) -> None:
+    def progress(done: int, total: int) -> None:
+        with _REGION_JOBS_LOCK:
+            job = _REGION_JOBS.get(job_id)
+            if job is not None:
+                job.update({"progress": (done / total) if total else 0.0, "message": f"{done}/{total} 瓦片"})
+
+    try:
+        res = dem.prefetch(root, bbox, minzoom, maxzoom, progress=progress)
+        with _REGION_JOBS_LOCK:
+            job = _REGION_JOBS.get(job_id)
+            if job is not None:
+                job.update({"state": "done", "progress": 1.0, "tiles": res["tiles"], "maxzoom": res["maxzoom"]})
+    except Exception as exc:  # 兜底：预取失败不致命（后续视口仍会惰性取）
+        with _REGION_JOBS_LOCK:
+            job = _REGION_JOBS.get(job_id)
+            if job is not None:
+                job.update({"state": "failed", "message": f"预取失败: {exc}"})
+    finally:
+        with _DEM_PREFETCH_LOCK:
+            _DEM_PREFETCH_INFLIGHT.discard(_dem_key(bbox))
+
+
+@router.post("/dem/prefetch")
+def dem_prefetch(payload: DemPrefetchIn, request: Request) -> dict[str, object]:
+    """按 bbox 后台预取 DEM 瓦片（路线打开/规划后预热 3D；共用同一 LRU 缓存）。"""
+    if len(payload.bbox) < 4:
+        raise _bad(ValueError("bbox 需 4 个数：south,west,north,east"))
+    bbox = tuple(float(v) for v in payload.bbox[:4])
+    minzoom = max(0, min(int(payload.minzoom), dem.DEM_UPSTREAM_MAX_ZOOM))
+    maxzoom = max(minzoom, min(int(payload.maxzoom), dem.DEM_UPSTREAM_MAX_ZOOM))
+    total = dem.count_prefetch(bbox, minzoom, maxzoom)
+    key = _dem_key(bbox)
+    with _DEM_PREFETCH_LOCK:
+        if key in _DEM_PREFETCH_INFLIGHT:
+            return {"deduped": True, "tiles": total}
+        _DEM_PREFETCH_INFLIGHT.add(key)
+    job_id = uuid.uuid4().hex[:12]
+    with _REGION_JOBS_LOCK:
+        _REGION_JOBS[job_id] = {"state": "running", "message": "排队…", "progress": 0.0}
+    threading.Thread(
+        target=_dem_prefetch_worker,
+        args=(job_id, _archive(request).root, bbox, minzoom, maxzoom),
+        daemon=True,
+    ).start()
+    return {"job_id": job_id, "tiles": total, "deduped": False}
+
+
+@router.get("/dem/prefetch/{job_id}")
+def dem_prefetch_status(job_id: str, request: Request) -> dict[str, object]:
+    with _REGION_JOBS_LOCK:
+        job = _REGION_JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return {
+        "state": job["state"],
+        "message": job.get("message") or "",
+        "progress": job.get("progress") or 0.0,
+        "tiles": job.get("tiles"),
+        "maxzoom": job.get("maxzoom"),
+    }
 
 
 @router.post("/routebooks/import", status_code=201)

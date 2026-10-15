@@ -79,7 +79,7 @@ TileRouter(低档 manifest + 扫 tmp/tiles_hi) ──> GET /api/tiles/{z}/{x}/{y
 - 只改 `region` 源：`tiles:["/api/tiles/{z}/{x}/{y}"]`（原 `pmtiles:///tiles/region.pmtiles/...`），`minzoom:0, maxzoom:16`。**层定义/`LOCAL_VECTOR_LAYERS`/glyphs 全不动**（schema 不变）。
 
 ### 改 `frontend/app.js`
-- `pmtiles` 协议注册保留（terrain 仍用 `pmtiles:///tiles/terrain.pmtiles`）。
+- `pmtiles` 协议注册保留（`region.pmtiles` 等仍用它）。（**后续已改**：DEM 不再用 `pmtiles:///tiles/terrain.pmtiles`——改走后端 `GET /api/dem/{z}/{x}/{y}` 惰性代理 + 有界 LRU 缓存，见 DESIGN §7.6/§11。）
 - 覆盖感知：`loadCoverage()` 拉 `/api/tiles/coverage`（缓存）；纯函数 `boundsOverlapUnion(mapBounds)` / `gridCellsOf(bounds)`。
 - **路书地图** `ensureRbMap`（~1804）加去抖 `moveend`：视口出并集 且 `plan` 显示**本地 PBF 覆盖** → 静默 `POST /api/tiles/ensure {allow_download:false}`（切视口吸附到的 0.5° 格）；**保持本地矢量源开着，不切在线**；未覆盖处 204 留白。
 - **出框提示（仅无本地 PBF 时）**：`plan.pbf_present=false` → 留白 + 「下载该区域」按钮（点后弹确认展示 `est_bytes`/`pbf_url`，确认再 `allow_download:true`）。

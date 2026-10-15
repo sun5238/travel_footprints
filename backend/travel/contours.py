@@ -1,14 +1,14 @@
-"""等高线 overlay：从 terrain.pmtiles 的 DEM 提等高线 GeoJSON（2D 俯视"高度信息"）。
+"""等高线 overlay：从 raw terrarium DEM 瓦片提等高线 GeoJSON（2D 俯视"高度信息"）。
 
-2D 地形叠加的"高度"看得见靠三类：山影(hillshade，前端浏览器侧直接用 dem source)、
+2D 地形叠加的"高度"看得见靠三类：山影(hillshade，前端浏览器侧经 /api/dem 代理)、
 等高线(本模块生成矢量)、海拔着色。本模块生成等高线：
-1. 从 terrain.pmtiles（terrarium DEM，z13）按 bbox mosaic 成高程网格 + 仿射；
+1. 从 ``<root>/tmp/terrain_zxy``（raw terrarium，z13）按 bbox mosaic 成高程网格 + 仿射；
 2. 用 matplotlib 提等高线（可靠，避免手写 marching-squares 表格错误）；
 3. 折线转 [lng,lat] GeoJSON，落 ``<root>/tiles/contours.geojson``；
 4. 前端把 contours.geojson 叠在山影上，随"地形"开关显隐。
 
 纯函数：``_elev_from_tile``（terrarium PNG 解码）可测；mosaic/建线为构建时行为
-（pmtiles/matplotlib 属 requirements-build 惰性依赖）。
+（matplotlib/numpy 属 requirements-build 惰性依赖）。
 """
 
 from __future__ import annotations
@@ -42,8 +42,8 @@ def _merc_y_to_lat(yf: float) -> float:
     return math.degrees(math.atan(math.sinh(math.pi - 2.0 * math.pi * yf)))
 
 
-def mosaic_dem(reader: Any, bbox: tuple[float, float, float, float], z: int = TERRAIN_ZOOM):
-    """从 terrain.pmtiles reader 读 bbox 覆盖的 z 级瓦片 → (elev 网格, (dp_x, e, west, north))。
+def mosaic_dem(tiles_dir: Path, bbox: tuple[float, float, float, float], z: int = TERRAIN_ZOOM):
+    """从 ``<tiles_dir>/<z>/<x>/<y>.png``（raw terrarium）读 bbox 覆盖瓦片 → (elev 网格, (dp_x, e, west, north))。
 
     网格行序北→南（row=0 顶）、列序西→东；仿射：lng = west + col*dp_x；lat = north + row*e（e<0）。
     """
@@ -53,10 +53,15 @@ def mosaic_dem(reader: Any, bbox: tuple[float, float, float, float], z: int = TE
     x0, x1, y0, y1 = tile_range(south, west, north, east, z)
     tw, th = (x1 - x0 + 1) * 256, (y1 - y0 + 1) * 256
     elev = np.full((th, tw), np.nan, dtype=np.float32)
+    base = Path(tiles_dir)
     for y in range(y0, y1 + 1):
         for x in range(x0, x1 + 1):
-            blob = reader.get(z, x, y)
-            if blob is None:
+            png = base / str(z) / str(x) / f"{y}.png"
+            if not png.exists():
+                continue
+            try:
+                blob = png.read_bytes()
+            except OSError:
                 continue
             tile = _elev_from_tile(blob)
             row, col = (y - y0) * 256, (x - x0) * 256
@@ -111,7 +116,7 @@ def _simplify(coords: list[list[float]], tol: float) -> list[list[float]]:
 
 
 def contour_lines(
-    reader: Any,
+    tiles_dir: Path,
     bbox: tuple[float, float, float, float],
     levels: list[float],
     z: int = TERRAIN_ZOOM,
@@ -126,7 +131,7 @@ def contour_lines(
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    elev, affine = mosaic_dem(reader, bbox, z)
+    elev, affine = mosaic_dem(tiles_dir, bbox, z)
     valid = ~np.isnan(elev)
     if valid.sum() == 0:
         raise ValueError("DEM 无有效高程（瓦片缺失？）")
@@ -172,7 +177,7 @@ def _auto_levels(south: float, west: float, north: float, east: float, step: flo
 
 
 def main(argv: list[str] | None = None) -> None:
-    ap = argparse.ArgumentParser(description="从 terrain.pmtiles 提等高线 → contours.geojson")
+    ap = argparse.ArgumentParser(description="从 raw terrarium 瓦片提等高线 → contours.geojson")
     ap.add_argument("--data-root", default=None)
     ap.add_argument("--region", default="chengdu")
     ap.add_argument("--bbox", default=None, help="形如 s,w,n,e，覆盖 --region")
@@ -196,22 +201,13 @@ def main(argv: list[str] | None = None) -> None:
     bbox = (south, west, north, east)
     print(f"    bbox(s,w,n,e): {south:.4f}, {west:.4f}, {north:.4f}, {east:.4f}")
 
-    tm = root / "tiles" / "terrain.pmtiles"
-    if not tm.exists():
-        raise ValueError(f"缺少 terrain.pmtiles: {tm}（先跑 ./scripts/build-terrain.sh）")
+    tiles_dir = root / "tmp" / "terrain_zxy"
+    if not tiles_dir.exists() or not any(tiles_dir.glob("*/*/*.png")):
+        raise ValueError(f"缺 raw DEM 瓦片: {tiles_dir}（先跑 ./scripts/build-terrain.sh --download）")
 
     levels = [float(v) for v in args.levels.split(",")] if args.levels else _auto_levels(*bbox, step=100.0)
-    try:
-        from pmtiles.reader import Reader, MmapSource
-
-        reader = Reader(MmapSource(open(tm, "rb")))
-        print(f"==> 提等高线 levels={levels}（z{TERRAIN_ZOOM}）")
-        fc = contour_lines(reader, bbox, levels)
-    finally:
-        try:
-            reader.close()
-        except Exception:
-            pass
+    print(f"==> 提等高线 levels={levels}（z{TERRAIN_ZOOM}）")
+    fc = contour_lines(tiles_dir, bbox, levels)
 
     out = Path(args.out) if args.out else root / "tiles" / "contours.geojson"
     out.parent.mkdir(parents=True, exist_ok=True)

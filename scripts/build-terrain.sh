@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# 3D 地形 DEM：AWS Terrain Tiles (terrarium) → terrain.pmtiles（离线 3D 地图）。
+# DEM raw 瓦片下载：AWS Terrain Tiles (terrarium) → <数据根>/tmp/terrain_zxy/。
+# 前端「地形」(2D 山影) / 「3D」经后端 /api/dem 惰性代理读取；此目录为本地命中层，
+# 同时供 slope.py（z13 采样）与 contours.py 复用。不再打包/放大（放大走前端运行期）。
 # 用法:
-#   ./scripts/build-terrain.sh --region chengdu        # 已有瓦片/直接打包
-#   ./scripts/build-terrain.sh --region chengdu --download   # 瓦片缺失自动下载(~40MB)
+#   ./scripts/build-terrain.sh --region chengdu            # 下成都走廊 bbox 的 raw（增量）
 #
-# 依赖：pmtiles（pip 构建时，providess pmtiles-convert）+ 本模块下载 terrarium PNG。
+# 依赖：仅本模块下载 terrarium PNG（无需 pmtiles/numpy）。
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -20,8 +21,6 @@ while [[ $# -gt 0 ]]; do
     --bbox) EXTRA+=(--bbox "${2:-}"); shift 2 ;;
     --min-zoom) EXTRA+=(--min-zoom "${2:-}"); shift 2 ;;
     --max-zoom) EXTRA+=(--max-zoom "${2:-}"); shift 2 ;;
-    --out) EXTRA+=(--out "${2:-}"); shift 2 ;;
-    --download) EXTRA+=(--download); shift ;;
     *) echo "未知参数: $1"; exit 2 ;;
   esac
 done
@@ -31,10 +30,7 @@ if [ ! -d backend/.pylibs ]; then
   exit 1
 fi
 
-echo "==> 安装构建时依赖（pyrosm + rasterio + numpy + pmtiles）"
-"$PY" -m pip install --disable-pip-version-check --target backend/.pylibs -r backend/requirements-build.txt
-
-echo "==> 打包 3D 地形"
+echo "==> 下载 raw DEM 瓦片"
 ( cd backend && PYTHONPATH=.:.pylibs "$PY" -m travel.terrain --region "$REGION" "${EXTRA[@]}" )
 
-echo "完成。terrain.pmtiles 在 <数据根>/tiles/，路书/演示页开 2D/3D 开关即可看到山体。"
+echo "完成。raw DEM 在 <数据根>/tmp/terrain_zxy/；前端开「地形」/「3D」即可看到山体。"

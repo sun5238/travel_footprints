@@ -4,6 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  bboxOfLine,
   boundsOverlapUnion,
   boundsWithinUnion,
   cumulativeKm,
@@ -910,4 +911,17 @@ test("boundsWithinUnion 完全包含判定", () => {
   assert.equal(boundsWithinUnion({ south: 30.2, west: 103.6, north: 30.8, east: 104.2 }, union), true);
   assert.equal(boundsWithinUnion({ south: 29.9, west: 103.6, north: 30.8, east: 104.2 }, union), false); // 南越界
   assert.equal(boundsWithinUnion({ south: 30.2, west: 103.6, north: 30.8, east: 104.9 }, union), false); // 东越界
+});
+
+// 线坐标 → bbox [s,w,n,e]（DEM 预取用）；顺序与点序无关，点为 [lng,lat]。
+test("bboxOfLine 求 bbox 且顺序固定 south,west,north,east", () => {
+  const line = [[103.56, 31.05], [104.06, 30.65], [103.9, 30.9]];
+  assert.deepEqual(bboxOfLine(line), [30.65, 103.56, 31.05, 104.06]);
+});
+
+test("bboxOfLine 点不足/非法 → null", () => {
+  assert.equal(bboxOfLine([]), null);
+  assert.equal(bboxOfLine([[104, 30]]), null);
+  assert.equal(bboxOfLine(null), null);
+  assert.equal(bboxOfLine([[NaN, 30], ["x", 31]]), null); // 全部非法
 });

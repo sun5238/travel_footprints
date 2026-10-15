@@ -11,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 
+from . import dem
 from .api import router
 from .config import resolve_data_root
 from .routing import RoutingGraph
@@ -46,6 +47,8 @@ def create_app(
     async def lifespan(_app: FastAPI):
         # 高档底图是会话临时产物：启动清一次（兜崩溃遗留），退出即清（全程有界）。
         clear_temp_tiles(archive.root)
+        # DEM 缓存是持久产物（离线覆盖靠它），**不清**；仅启动修剪一次崩溃遗留的超限。
+        dem.enforce_dem_cap(archive.root)
         try:
             yield
         finally:

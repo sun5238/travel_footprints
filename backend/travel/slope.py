@@ -1,8 +1,7 @@
 """用本地 DEM 沿路线算坡度/海拔剖面——路书路线"按坡度着色"与"海拔曲线 + 爬坡单元"共用。
 
 DEM 来源：``<data_root>/tmp/terrain_zxy/<z>/<x>/<y>.png``（terrarium 编码的**原始**高程瓦片）。
-注意：``tiles/terrain.pmtiles`` 已被 `terrain.py --exaggerate` 放大了相对高度（只用于山影显示），
-**算坡度/海拔必须用未放大的原始瓦片**，故读这里。
+（已无预放大包：2D 山影/3D 均走 ``/api/dem`` 代理的 raw；此处读本地 raw，z13 采样算坡度/海拔。）
 
 - ``sample(lat, lng, tiles_dir, z)``：最近邻取像素高程(m)（带瓦片缓存）。
 - ``sample_avg(lat, lng, tiles_dir, z, half)``：中心周围 (2half+1)² 像素平均 → 抗单像素噪声。

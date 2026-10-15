@@ -53,18 +53,10 @@
 
       // 底图用与 app 共用的 OSM Carto 风格（mapstyle.js）
       const style = makeBaseStyle("bg");
-      // 叠加地形山影（DEM 相对高度已在构建时放大；见 backend/travel/terrain.py）
-      style.sources.dem = {
-        type: "raster-dem",
-        tiles: ["pmtiles:///tiles/terrain.pmtiles/{z}/{x}/{y}"],
-        tileSize: 256,
-        encoding: "terrarium",
-        minzoom: 10,
-        maxzoom: 13,
-      };
+      // DEM 源 dem3d 已由 makeBaseStyle 声明（后端惰性代理 + 有界 LRU 缓存）。
       const hillIdx = style.layers.findIndex((l) => l.id === "osm-building");
       style.layers.splice(hillIdx < 0 ? style.layers.length : hillIdx, 0, {
-        id: "t-hillshade", type: "hillshade", source: "dem", layout: { visibility: "none" },
+        id: "t-hillshade", type: "hillshade", source: "dem3d", layout: { visibility: "none" },
         paint: {
           "hillshade-exaggeration": 1.0,
           "hillshade-method": "multidirectional",
@@ -80,13 +72,14 @@
         center: [104.06, 30.57],
         zoom: 11,
         maxZoom: 15,
+        maxPitch: 85,
       });
-      map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-left");
-      // 地形山影开关（DEM 相对高度已在构建时放大）
+      map.addControl(new maplibregl.NavigationControl({ showCompass: true, visualizePitch: true }), "top-left");
+      // 地形开关：山影 + 3D 网格（DEM 走后端惰性代理 dem3d）
       const t3d = document.createElement("button");
       t3d.id = "t3d";
       t3d.textContent = "地形";
-      t3d.title = "地形山影";
+      t3d.title = "地形山影 + 3D";
       t3d.style.cssText = "position:absolute;left:10px;bottom:46px;z-index:10;padding:5px 10px;font:bold 12px ui-monospace,monospace;border:0;border-radius:6px;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.3);cursor:pointer;";
       document.getElementById("map").appendChild(t3d);
       let terrainOn = false;
@@ -94,6 +87,13 @@
         terrainOn = !terrainOn;
         if (map.getLayer("t-hillshade")) {
           map.setLayoutProperty("t-hillshade", "visibility", terrainOn ? "visible" : "none");
+        }
+        if (terrainOn && map.getZoom() >= 8) {
+          map.setTerrain({ source: "dem3d", exaggeration: 1.5 });
+          map.easeTo({ pitch: 60, duration: 600 });
+        } else {
+          map.setTerrain(null);
+          map.easeTo({ pitch: 0, duration: 400 });
         }
         t3d.style.background = terrainOn ? "#cbe4ff" : "#fff";
       });

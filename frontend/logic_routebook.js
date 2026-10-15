@@ -837,3 +837,21 @@ export function boundsWithinUnion(bounds, unionBounds) {
   const [us, uw, un, ue] = unionBounds;
   return s >= us && w >= uw && n <= un && e <= ue;
 }
+
+// 一条线的坐标 [[lng,lat],...] → bbox [south,west,north,east]；点不足 2 或无有效点 → null。
+// 供 DEM 预取（POST /api/dem/prefetch 的 bbox）复用。
+export function bboxOfLine(coords) {
+  if (!Array.isArray(coords) || coords.length < 2) return null;
+  let s = Infinity, w = Infinity, n = -Infinity, e = -Infinity;
+  for (const c of coords) {
+    if (!Array.isArray(c) || c.length < 2) continue;
+    const lng = Number(c[0]), lat = Number(c[1]);
+    if (!Number.isFinite(lng) || !Number.isFinite(lat)) continue;
+    if (lat < s) s = lat;
+    if (lat > n) n = lat;
+    if (lng < w) w = lng;
+    if (lng > e) e = lng;
+  }
+  if (!Number.isFinite(s)) return null;
+  return [s, w, n, e];
+}

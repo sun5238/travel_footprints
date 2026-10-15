@@ -221,3 +221,11 @@ class TileEnsureIn(BaseModel):
 class ParseIn(BaseModel):
     text: str
     tz: str = DEFAULT_TIMEZONE
+
+
+class DemPrefetchIn(BaseModel):
+    """DEM 按 bbox 后台预取（路线打开/规划后预热 3D 地形；共用同一 LRU 缓存）。"""
+
+    bbox: list[float]  # [south, west, north, east]
+    minzoom: int = 8
+    maxzoom: int = 11

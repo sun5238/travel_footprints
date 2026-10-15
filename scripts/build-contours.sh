@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# 2D 等高线：从 terrain.pmtiles 提等高线 → contours.geojson（前端"地形"开关叠加）。
-# 依赖 build-terrain.sh 先产出 terrain.pmtiles。
+# 2D 等高线：从 raw DEM 瓦片(tmp/terrain_zxy)提等高线 → contours.geojson（前端"地形"开关叠加）。
+# 依赖 build-terrain.sh 先下 raw 瓦片。
 set -euo pipefail
 
 cd "$(dirname "$0")/.."

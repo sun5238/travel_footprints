@@ -12,6 +12,7 @@ import {
   yearsFromVisits,
 } from "/logic.js";
 import {
+  bboxOfLine,
   boundsWithinUnion,
   emptyEditorState,
   editorReducer,
@@ -422,30 +423,28 @@ createApp({
       }
     }
 
-    // 2D 地形叠加：山影(hillshade)。「地形」开关 on→显 t-hillshade。
-    // DEM 的"相对高度"已在构建时放大（terrain.py --exaggerate），故山影本身就能显山——
-    // 不做海拔设色（用户反馈"到处绿"易误导）。惰性 addSource/addLayer，底图 style 不受影响。
-    const terrainOnCache = new Map(); // map → bool
+    // 3D 地形（含山影）：**一个开关**同时开「2D 山影 hillshade」+「3D 地形网格 setTerrain」。
+    // 只抬高度不打光看不出"是山"（用户反馈），故合并。DEM 源 dem3d 在共享 style（mapstyle.js）
+    // 声明——后端惰性代理 + 有界 LRU 缓存，全球可用、走过即离线。
+    const terrain3dOnCache = new Map(); // map → bool
+    const DEM3D_MIN_CAMERA_ZOOM = 8; // 相机低于此值：山影与 3D 一并关（防低缩放拉整屏 DEM 瓦片）
+    const TERRAIN3D_EXAGGERATION = 1.5; // 垂直放大（运行期，无 hillshade 那种 [0,1] 上限）
+    const TERRAIN3D_MAX_ZOOM = 13; // 仅开 3D 时的放大上限（2D 底图不受限）
+    const TERRAIN3D_PITCH = 60; // 开启时默认俯角（45–65 之间起伏最易读）
+    function terrainZoomOk(map) {
+      return map.getZoom() >= DEM3D_MIN_CAMERA_ZOOM;
+    }
     function ensureTerrainLayers(map) {
-      if (!map.getSource("dem")) {
-        map.addSource("dem", {
-          type: "raster-dem",
-          tiles: ["pmtiles:///tiles/terrain.pmtiles/{z}/{x}/{y}"],
-          tileSize: 256,
-          encoding: "terrarium",
-          minzoom: 10,
-          maxzoom: 13,
-        });
-      }
+      if (!map.getSource("dem3d")) return; // 共享 style 应已声明
       const before = ["osm-building", "osm-road-motorway-casing"].find((id) => map.getLayer(id));
       if (!map.getLayer("t-hillshade")) {
         map.addLayer(
           {
-            id: "t-hillshade", type: "hillshade", source: "dem",
+            id: "t-hillshade", type: "hillshade", source: "dem3d",
             layout: { visibility: "none" },
             paint: {
               // hillshade-exaggeration 上限是 1（>1 会让整份 style 校验失败 → 地图空白）。
-              // 山体感靠 DEM 预放大相对高度 + 多光源。
+              // 源是 raw，山体感靠多光源；真正的垂直放大走 3D 的 terrain.exaggeration。
               "hillshade-exaggeration": 1.0,
               "hillshade-method": "multidirectional",
               "hillshade-shadow-color": "rgba(20,16,12,0.62)",
@@ -457,25 +456,33 @@ createApp({
         );
       }
     }
-    function applyTerrainVisibility(map, on) {
-      const vis = on ? "visible" : "none";
-      if (map.getLayer("t-hillshade")) map.setLayoutProperty("t-hillshade", "visibility", vis);
+    // 依「开关状态 + 当前缩放」刷新山影可见性 + 地形网格（缩放守卫的唯一入口）。
+    function refreshTerrain(map, on) {
+      const ok = on && terrainZoomOk(map);
+      if (map.getLayer("t-hillshade")) {
+        map.setLayoutProperty("t-hillshade", "visibility", ok ? "visible" : "none");
+      }
+      if (!map.getSource("dem3d")) return;
+      if (ok) map.setTerrain({ source: "dem3d", exaggeration: TERRAIN3D_EXAGGERATION });
+      else map.setTerrain(null); // 关掉或缩太小 → 不取地形瓦片
     }
-    class TerrainToggle {
+    class Terrain3DToggle {
       constructor(map) {
         this._map = map;
         this._on = false;
         this._el = null;
         this._btn = null;
+        this._origMaxZoom = null;
+        this._onZoom = null;
       }
       onAdd() {
         const el = document.createElement("div");
         el.className = "maplibregl-ctrl maplibregl-ctrl-group";
         const btn = document.createElement("button");
         btn.type = "button";
-        btn.title = "地形山影";
+        btn.title = "3D 地形";
         btn.style.cssText = "width:34px;height:30px;display:block;padding:4px;cursor:pointer;border:0;background:#fff;font:bold 11px/1 ui-monospace,monospace;color:#333;";
-        btn.textContent = "地形";
+        btn.textContent = "3D";
         el.appendChild(btn);
         btn.addEventListener("click", () => this.toggle());
         this._el = el;
@@ -483,18 +490,44 @@ createApp({
         return el;
       }
       onRemove() {
+        this._detachZoom();
         if (this._el && this._el.parentNode) this._el.parentNode.removeChild(this._el);
         this._el = null;
         this._btn = null;
       }
+      _detachZoom() {
+        if (this._onZoom) {
+          this._map.off("zoom", this._onZoom);
+          this._onZoom = null;
+        }
+      }
       toggle() {
-        this._on = !this._on;
+        const on = !this._on;
+        this._on = on;
         const map = this._map;
-        terrainOnCache.set(map, this._on);
-        if (this._on) ensureTerrainLayers(map); // 首次开时才加 dem 源与山影层
-        applyTerrainVisibility(map, this._on);
-        this._btn.style.background = this._on ? "#cbe4ff" : "#fff";
-        this._btn.title = this._on ? "关闭地形山影" : "地形山影";
+        terrain3dOnCache.set(map, on);
+        if (on) {
+          ensureTerrainLayers(map); // 合并：开 3D 一并上山影
+          // 仅 3D 时限制放大上限；关时还原（2D 底图照旧能放到街道级）。
+          this._origMaxZoom = map.getMaxZoom();
+          map.setMaxZoom(TERRAIN3D_MAX_ZOOM);
+          refreshTerrain(map, true);
+          if (terrainZoomOk(map)) map.easeTo({ pitch: TERRAIN3D_PITCH, duration: 600 });
+          if (!this._onZoom) {
+            this._onZoom = () => refreshTerrain(map, this._on); // 缩到 <8 自动关、回到 ≥8 自动开
+            map.on("zoom", this._onZoom);
+          }
+        } else {
+          this._detachZoom();
+          refreshTerrain(map, false);
+          map.easeTo({ pitch: 0, duration: 400 });
+          if (this._origMaxZoom != null) {
+            map.setMaxZoom(this._origMaxZoom);
+            this._origMaxZoom = null;
+          }
+        }
+        this._btn.style.background = on ? "#cbe4ff" : "#fff";
+        this._btn.title = on ? "关闭 3D 地形" : "3D 地形";
       }
     }
 
@@ -608,13 +641,14 @@ createApp({
         container: "map",
         center: [104.06, 30.67],
         zoom: 3.6,
+        maxPitch: 85,
         style: makeBaseStyle("bg"),
       });
       // 首页地图 = 全球足迹概览：默认在线 OSM 栅格（本地切片仅覆盖成都框，global 视图大部无切片）；
       // 路书编辑器地图保持本地矢量默认（见 ensureRbMap）。
       map.on("load", () => setLocalBase(map, false));
-      map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-left");
-      map.addControl(new TerrainToggle(map), "top-left");
+      map.addControl(new maplibregl.NavigationControl({ showCompass: true, visualizePitch: true }), "top-left");
+      map.addControl(new Terrain3DToggle(map), "top-left");
       cityFlyControl = new CityFlyControl({
         getMap: () => map,
         onAll: () => syncMapSources(),
@@ -1112,11 +1146,26 @@ createApp({
       loadRbElevProfile(); // 空线 → 置 null，不请求
     }
 
+    const _demPrefetched = new Set(); // 会话内去重：同一路线 bbox 只预取一次
+    function prefetchDem(bbox) {
+      if (!bbox) return;
+      const key = bbox.map((v) => Math.round(v * 1000) / 1000).join(",");
+      if (_demPrefetched.has(key)) return;
+      _demPrefetched.add(key);
+      // 后台预热 3D 地形（共用后端 LRU 缓存）；离线/失败静默——视口惰性仍会兜底。
+      fetch("/api/dem/prefetch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ bbox, minzoom: 8, maxzoom: 11 }),
+      }).catch(() => {});
+    }
+
     async function openRb(id) {
       rbBusy.value = true;
       try {
         const book = await (await api(`/routebooks/${id}`)).json();
         rbSet({ type: "load", book });
+        prefetchDem(bboxOfLine(book?.geometry?.geojson?.coordinates));
         rbAutoFitted = false; // 打开另一本书：允许自动出候选时重新框视角
         rbCenterRevealed.value = false; // 重新打开 → 环绕中心回到"查看态"隐藏（改过才再露出）
         rbView.value = "editor";
@@ -1145,8 +1194,8 @@ createApp({
       return true;
     }
 
-    function backToRbList() {
-      if (!rbLeaveGuard()) return;
+    // 真正离开编辑器回列表（不含确认）；backToRbList 与 goView 共用。
+    function _leaveEditorToList() {
       rbView.value = "list";
       rbPendingAdd.value = false;
       rbCenterRevealed.value = false; // 离开编辑器 → 会话 latch 复位
@@ -1155,9 +1204,19 @@ createApp({
       loadRbList();
     }
 
-    // 顶栏切换（看板/路书/设置）：编辑器有未保存修改时先确认。
+    function backToRbList() {
+      if (!rbLeaveGuard()) return;
+      _leaveEditorToList();
+    }
+
+    // 顶栏切换（看板/路书/设置）：处在编辑器时，任何切换都视为"离开编辑器"——
+    // 有未保存修改先确认，然后回列表（含再次点「路书」：原来只改 view，view 本就是
+    // routebooks → 没反应，旧草稿还留着）。
     function goView(v) {
-      if (view.value === "routebooks" && rbView.value === "editor" && !rbLeaveGuard()) return;
+      if (view.value === "routebooks" && rbView.value === "editor") {
+        if (!rbLeaveGuard()) return;
+        _leaveEditorToList();
+      }
       view.value = v;
     }
 
@@ -1970,12 +2029,13 @@ createApp({
         container: "rb-map",
         center: [116.4, 39.9], // 默认首都北京（需求 1）
         zoom: 5,
+        maxPitch: 85,
         style: makeBaseStyle("rb-bg"),
       });
       // 底图默认本地矢量（makeBaseStyle layout 默认可见）；无需在线探测。
       if (typeof window !== "undefined") window.__rbMap = rbMap;
-      rbMap.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-left");
-      rbMap.addControl(new TerrainToggle(rbMap), "top-left");
+      rbMap.addControl(new maplibregl.NavigationControl({ showCompass: true, visualizePitch: true }), "top-left");
+      rbMap.addControl(new Terrain3DToggle(rbMap), "top-left");
       rbMap.addControl(new SlopeToggle(rbMap, rbRouteLineString), "top-left");
       rbCityFlyControl = new CityFlyControl({
         getMap: () => rbMap,

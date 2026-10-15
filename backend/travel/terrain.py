@@ -1,23 +1,20 @@
-"""3D 地形 DEM 打包：AWS Terrain Tiles (terrarium) → terrain.pmtiles（离线 3D 地图）。
+"""DEM raw 瓦片下载：AWS Terrain Tiles (terrarium) → ``<数据根>/tmp/terrain_zxy/``。
 
 数据源：AWS Terrain Tiles ``https://elevation-tiles-prod.s3.amazonaws.com/terrarium/{z}/{x}/{y}.png``
-（免费匿名，z0-15，terrarium 编码的 256px DEM PNG——正是 MapLibre ``raster-dem`` +
-``encoding:"terrarium"`` 的标准输入）。
+（免费匿名，z0-15，terrarium 编码的 256px DEM PNG）。
 
-流程：按 bbox 下载 z[min..max] 的 terrarium PNG → ``pmtiles-convert``（pip ``pmtiles`` 附带的
-构建时 CLI）打成 ``<数据根>/tiles/terrain.pmtiles``。后端 `/tiles` 静态挂 + 前端 pmtiles 协议
-已就绪（region.pmtiles 同一入口），零后端改动；浏览器端按范围请求取瓦片即能上地形。
+**只下 raw，不打包、不放大**：3D/2D 山影由前端经后端 ``/api/dem/{z}/{x}/{y}`` 惰性代理
+（``dem.py``），本模块的下载用于**预置走廊 raw**（也作 ``dem.py`` 的本地命中层与
+``slope.py``/``contours.py`` 的采样源）。垂直放大交给前端运行期 ``terrain.exaggeration``。
 
-边界 §9：Terrain Tiles 是"用户主动下载的区域栅格"，落数据根 ``tmp/terrain_zxy/``（原始瓦片）
-与 ``tiles/terrain.pmtiles``（派生包，重建贵→落盘），与 Overpass/WorldCover 同语义。
-纯函数 ``tile_range``（Web-Mercator 切块）可测试；下载/打包为构建时行为（模块顶层不 import
-httpx，运行时不加载）。
+与 Overpass/WorldCover 同语义：用户主动下载的区域栅格，落数据根下，增量跳过已存在。
+纯函数 ``tile_range``（Web-Mercator 切块）/``count_tiles`` 可测试；下载为构建时行为
+（顶层不 import httpx，运行时不加载）。
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import math
 import subprocess
 from pathlib import Path
@@ -25,7 +22,8 @@ from pathlib import Path
 from .config import resolve_data_root
 from .routing import load_pack
 
-# 数据源与默认范围（成都走廊 bbox 由路网包节点推断，见 main）
+# 数据源与默认范围。raw 层同时喂：slope.py（z13 采样）+ 后端 /api/dem 代理（前端 z≤11）。
+# 故默认仍下到 z13（走廊内，量小）；前端 3D/山影只用 z≤11（~90m，省流量）。
 TERRAIN_URL_TMPL = "https://elevation-tiles-prod.s3.amazonaws.com/terrarium/{z}/{x}/{y}.png"
 DEFAULT_MIN_ZOOM = 10
 DEFAULT_MAX_ZOOM = 13
@@ -76,7 +74,7 @@ def download_terrain(
     min_zoom: int = DEFAULT_MIN_ZOOM,
     max_zoom: int = DEFAULT_MAX_ZOOM,
 ) -> tuple[int, int, list[tuple[int, int, int]]]:
-    """下载 bbox 覆盖的 terrarium PNG 到 tmp_dir/{z}/{x}/{y}.png；返回 (总数, 成功数, 失败表)。"""
+    """下载 bbox 覆盖的 raw terrarium PNG 到 tmp_dir/{z}/{x}/{y}.png；返回 (总数, 成功数, 失败表)。"""
     south, west, north, east = bbox
     todo: list[tuple[int, int, int, str]] = []
     for z in range(min_zoom, max_zoom + 1):
@@ -97,31 +95,6 @@ def download_terrain(
     return len(todo), ok, missing
 
 
-def build_pmtiles(tile_dir: Path, out_path: Path, min_zoom: int, max_zoom: int) -> Path:
-    """把 z/x/y 目录打成 pmtiles（调用 `pmtiles.convert.disk_to_pmtiles` 库函数）。
-
-    pip --target 不装 console script（无 pmtiles-convert bin），直接复用库里的打包函数。
-    """
-    tile_dir.mkdir(parents=True, exist_ok=True)
-    meta = {"format": "png", "minzoom": min_zoom}
-    (tile_dir / "metadata.json").write_text(json.dumps(meta), encoding="utf-8")
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        from pmtiles.convert import disk_to_pmtiles
-    except ImportError as exc:
-        raise ValueError(
-            "打包 terrain.pmtiles 需要构建时依赖 pmtiles（requirements-build.txt）。"
-            "先装：cd backend && python3.12 -m pip install --target .pylibs -r requirements-build.txt"
-        ) from exc
-    print(f"==> disk_to_pmtiles → {out_path}")
-    disk_to_pmtiles(
-        str(tile_dir), str(out_path), maxzoom=max_zoom, scheme="zxy", tile_format="png", verbose=True
-    )
-    if not out_path.exists() or out_path.stat().st_size == 0:
-        raise ValueError(f"打包产出无效: {out_path}")
-    return out_path
-
-
 def count_tiles(bbox: tuple[float, float, float, float], min_zoom: int, max_zoom: int) -> int:
     """bbox 在某 zoom 区间应覆盖的瓦片总数（完整性判断用）。"""
     total = 0
@@ -131,91 +104,13 @@ def count_tiles(bbox: tuple[float, float, float, float], min_zoom: int, max_zoom
     return total
 
 
-def median_elevation(src: Path, sample: int = 4000) -> float:
-    """抽样估计 DEM 中位高程（"相对高度"放大的参考基准）。"""
-    import numpy as np
-    from PIL import Image
-
-    vals = []
-    for png in list(src.glob("*/*/*.png"))[:6]:
-        a = np.asarray(Image.open(png).convert("RGB")).astype(np.float32)
-        e = a[..., 0] * 256.0 + a[..., 1] + a[..., 2] / 256.0 - 32768.0
-        vals.append(e.ravel()[:: max(1, e.size // sample)])
-    return float(np.median(np.concatenate(vals))) if vals else 0.0
-
-
-def _blur_axis(a, r: int, axis: int):
-    """沿 axis 做边长 2r+1 的盒式滑动平均（edge padding）。"""
-    import numpy as np
-
-    if r <= 0:
-        return a
-    k = 2 * r + 1
-    pad = [(0, 0), (0, 0)]
-    pad[axis] = (r, r)
-    ap = np.pad(a, pad, mode="edge")
-    c = np.cumsum(ap, axis=axis, dtype=np.float64)
-    zshape = list(c.shape)
-    zshape[axis] = 1
-    c = np.concatenate([np.zeros(zshape), c], axis=axis)
-    n = a.shape[axis]
-    hi = np.take(c, np.arange(k, k + n), axis=axis)
-    lo = np.take(c, np.arange(0, n), axis=axis)
-    return ((hi - lo) / k).astype(a.dtype)
-
-
-def smooth_elevation(e, radius: float, passes: int = 2):
-    """对高程网格做低通（多趟盒式≈高斯），抹掉 DEM 像素级噪声、保留大山体走势。"""
-    r = int(round(radius))
-    if r <= 0:
-        return e
-    for _ in range(max(1, passes)):
-        e = _blur_axis(_blur_axis(e, r, 1), r, 0)
-    return e
-
-
-def amplify_dir(src: Path, dst: Path, k: float, ref: float, smooth_px: float = 2.0) -> int:
-    """DEM：先低通平滑（压噪声）→ 再按"相对高度"放大 e'=ref+(e-ref)*k，写 dst。
-
-    放大让山影对低起伏地形更明显（MapLibre hillshade-exaggeration 上限为 1，只能预处理 DEM）；
-    但直接放大会把网格噪声一起放大成"坑坑洼洼"，故先平滑。
-    """
-    import numpy as np
-    from PIL import Image
-
-    n = 0
-    for png in src.glob("*/*/*.png"):
-        out = dst / png.relative_to(src)
-        if out.exists():
-            n += 1
-            continue
-        a = np.asarray(Image.open(png).convert("RGB")).astype(np.float32)
-        e = a[..., 0] * 256.0 + a[..., 1] + a[..., 2] / 256.0 - 32768.0
-        e = smooth_elevation(e, smooth_px)
-        # 取整到整米：抹掉亚米级小数（terrarium 的 B 通道），PNG 压缩率大升（否则平滑后体积翻几倍）
-        v = np.round(np.clip(ref + (e - ref) * k, -32768.0, 32767.0)) + 32768.0
-        r = np.floor(v / 256.0)
-        g = np.floor(v - r * 256.0)
-        b = np.floor((v - r * 256.0 - g) * 256.0)
-        rgb = np.stack([r, g, b], axis=-1).astype(np.uint8)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        Image.fromarray(rgb, "RGB").save(out, optimize=True)
-        n += 1
-    return n
-
-
 def main(argv: list[str] | None = None) -> None:
-    ap = argparse.ArgumentParser(description="AWS Terrain Tiles → terrain.pmtiles（离线 3D 地形）")
+    ap = argparse.ArgumentParser(description="下载 raw terrarium DEM 瓦片（3D/2D 共用）")
     ap.add_argument("--data-root", default=None, help="数据根（默认 TRAVEL_DATA_ROOT 或 ./travel_data）")
     ap.add_argument("--region", default="chengdu", help="规划区域 id（推断 bbox，默认）")
     ap.add_argument("--bbox", default=None, help="形如 s,w,n,e，覆盖 --region")
     ap.add_argument("--min-zoom", type=int, default=DEFAULT_MIN_ZOOM)
     ap.add_argument("--max-zoom", type=int, default=DEFAULT_MAX_ZOOM)
-    ap.add_argument("--out", default=None, help="输出 pmtiles（默认 <root>/tiles/terrain.pmtiles）")
-    ap.add_argument("--download", action="store_true", help="瓦片缺失时自动下载")
-    ap.add_argument("--exaggerate", type=float, default=4.0, help="相对高度放大倍数（>1 让山影更明显；1=原始 DEM）")
-    ap.add_argument("--ref", type=float, default=None, help="放大参考基准高程（默认取 DEM 中位）")
-    ap.add_argument("--smooth", type=float, default=1.5, help="放大前的高程低通半径(px)，抹 DEM 噪声")
     args = ap.parse_args(argv)
 
     root = resolve_data_root(args.data_root)
@@ -237,25 +132,13 @@ def main(argv: list[str] | None = None) -> None:
 
     tmp_dir = root / "tmp" / "terrain_zxy"
     expected = count_tiles(bbox, args.min_zoom, args.max_zoom)
-    existing = sum(1 for _ in tmp_dir.glob("*/*/*.png"))
-    print(f"    预期瓦片 {expected}，已有 {existing}")
-    if existing < expected and not args.download:
-        raise ValueError(f"瓦片不全（{existing}/{expected}）。加 --download 补齐（增量，已下载的跳过）")
-    if existing < expected:
-        _total, ok, missing = download_terrain(bbox, tmp_dir, args.min_zoom, args.max_zoom)
-        if missing:
-            print(f"    警告：{len(missing)} 个瓦片下载失败，地形将缺省（试重跑 --download 补齐）")
-    pack_dir = tmp_dir
-    if args.exaggerate and args.exaggerate != 1.0:
-        ex = root / "tmp" / f"terrain_exag_{args.exaggerate:g}_{args.smooth:g}_r"
-        ref = args.ref if args.ref is not None else median_elevation(tmp_dir)
-        print(f"    相对高度放大 ×{args.exaggerate}（基准 {ref:.0f}m）→ {ex}")
-        amplify_dir(tmp_dir, ex, args.exaggerate, ref, args.smooth)
-        pack_dir = ex
-    out = Path(args.out) if args.out else root / "tiles" / "terrain.pmtiles"
-    build_pmtiles(pack_dir, out, args.min_zoom, args.max_zoom)
-    print(f"==> 地形包就绪: {out}  {out.stat().st_size / 1e6:.1f} MB")
-    print("    前端「地形」开关：山影(hillshade)按放大后的相对高度显山；刷路书/演示页即可。")
+    existing = sum(1 for _ in tmp_dir.glob("*/*/*.png")) if tmp_dir.exists() else 0
+    print(f"    预期瓦片 {expected}，已有 {existing}（增量下载，已存在跳过）")
+    _total, ok, missing = download_terrain(bbox, tmp_dir, args.min_zoom, args.max_zoom)
+    if missing:
+        print(f"    警告：{len(missing)} 个瓦片下载失败（重跑本命令补齐）")
+    print(f"==> raw DEM 就绪: {tmp_dir}")
+    print("    前端「地形」(2D 山影) / 「3D」经后端 /api/dem 惰性代理读取，此目录为本地命中层。")
 
 
 if __name__ == "__main__":

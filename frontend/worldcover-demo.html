@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>WorldCover 林荫分 · 全路网（M5 spike）</title>
+    <link rel="stylesheet" href="./vendor/maplibre/maplibre-gl.css" />
+    <style>
+      html, body, #map { margin: 0; height: 100%; width: 100%; }
+      #panel {
+        position: absolute; top: 12px; right: 12px; z-index: 10;
+        width: 260px; background: rgba(255,255,255,.95); border-radius: 10px;
+        box-shadow: 0 2px 10px rgba(0,0,0,.18); padding: 14px 16px 16px;
+        font: 13px/1.5 -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+        color: #222;
+      }
+      #panel h1 { font-size: 15px; margin: 0 0 10px; }
+      #panel .hint { color: #777; margin: 8px 0 0; }
+      #legend .row { display: flex; align-items: center; gap: 8px; margin: 4px 0; }
+      #legend .swatch { width: 16px; height: 12px; border-radius: 3px; flex: none; }
+      #legend .pct { margin-left: auto; color: #555; font-variant-numeric: tabular-nums; }
+      #stats { margin-top: 10px; border-top: 1px dashed #ddd; padding-top: 8px; }
+      #stats .total { font-weight: 600; }
+      #notice { margin-top: 8px; color: #888; font-size: 12px; }
+    </style>
+  </head>
+  <body>
+    <div id="map"></div>
+    <div id="panel">
+      <h1>WorldCover 林荫分 · 全路网</h1>
+      <div id="legend">
+        <div class="row"><span class="swatch" style="background:#1c7a2b"></span>浓荫<span class="pct" id="p-dense">–</span></div>
+        <div class="row"><span class="swatch" style="background:#6bb25f"></span>中荫<span class="pct" id="p-mid">–</span></div>
+        <div class="row"><span class="swatch" style="background:#b7d8a8"></span>疏荫<span class="pct" id="p-thin">–</span></div>
+        <div class="row"><span class="swatch" style="background:#d9d9d4"></span>无荫<span class="pct" id="p-none">–</span></div>
+      </div>
+      <div id="stats"><div class="total">统计加载中…</div></div>
+      <div class="hint">林荫分 = 路侧 ~40m 方窗内 WorldCover Tree cover 像素占比均值（2021）。<br />验证数据源用，不进路由权重。</div>
+    </div>
+    <script src="./vendor/pmtiles.js"></script>
+    <script type="module">
+      import * as maplibregl from "./vendor/maplibre/maplibre-gl.mjs";
+      import { makeBaseStyle } from "./mapstyle.js";
+
+      const COLORS = {
+        "浓荫": "#1c7a2b", "中荫": "#6bb25f", "疏荫": "#b7d8a8",
+        "无荫": "#d9d9d4", "缺数据": "#8a8a8a",
+      };
+
+      if (typeof window !== "undefined" && window.pmtiles && typeof maplibregl.addProtocol === "function") {
+        maplibregl.addProtocol("pmtiles", new window.pmtiles.Protocol().tile);
+      }
+
+      // 底图用与 app 共用的 OSM Carto 风格（mapstyle.js）
+      const style = makeBaseStyle("bg");
+      // 叠加地形山影（DEM 相对高度已在构建时放大；见 backend/travel/terrain.py）
+      style.sources.dem = {
+        type: "raster-dem",
+        tiles: ["pmtiles:///tiles/terrain.pmtiles/{z}/{x}/{y}"],
+        tileSize: 256,
+        encoding: "terrarium",
+        minzoom: 10,
+        maxzoom: 13,
+      };
+      const hillIdx = style.layers.findIndex((l) => l.id === "osm-building");
+      style.layers.splice(hillIdx < 0 ? style.layers.length : hillIdx, 0, {
+        id: "t-hillshade", type: "hillshade", source: "dem", layout: { visibility: "none" },
+        paint: {
+          "hillshade-exaggeration": 1.0,
+          "hillshade-method": "multidirectional",
+          "hillshade-shadow-color": "rgba(20,16,12,0.62)",
+          "hillshade-highlight-color": "rgba(255,255,255,0.68)",
+          "hillshade-accent-color": "rgba(20,16,12,0.3)",
+        },
+      });
+
+      const map = new maplibregl.Map({
+        container: "map",
+        style,
+        center: [104.06, 30.57],
+        zoom: 11,
+        maxZoom: 15,
+      });
+      map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-left");
+      // 地形山影开关（DEM 相对高度已在构建时放大）
+      const t3d = document.createElement("button");
+      t3d.id = "t3d";
+      t3d.textContent = "地形";
+      t3d.title = "地形山影";
+      t3d.style.cssText = "position:absolute;left:10px;bottom:46px;z-index:10;padding:5px 10px;font:bold 12px ui-monospace,monospace;border:0;border-radius:6px;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.3);cursor:pointer;";
+      document.getElementById("map").appendChild(t3d);
+      let terrainOn = false;
+      t3d.addEventListener("click", () => {
+        terrainOn = !terrainOn;
+        if (map.getLayer("t-hillshade")) {
+          map.setLayoutProperty("t-hillshade", "visibility", terrainOn ? "visible" : "none");
+        }
+        t3d.style.background = terrainOn ? "#cbe4ff" : "#fff";
+      });
+
+      function setPct(id, text) {
+        const el = document.getElementById(id);
+        if (el) el.textContent = text;
+      }
+
+      function renderStats(stats) {
+        const t = stats.total_km, b = stats.buckets || {};
+        const el = document.getElementById("stats");
+        const frac = (k) => (t ? ((b[k]?.km || 0) / t * 100).toFixed(1) + "%" : "–");
+        setPct("p-dense", frac("浓荫"));
+        setPct("p-mid", frac("中荫"));
+        setPct("p-thin", frac("疏荫"));
+        setPct("p-none", frac("无荫"));
+        el.innerHTML =
+          `<div class="total">总里程 ${t} km · ${stats.total_edges} 段</div>` +
+          `<div>平均树冠密度 ${stats.mean_tree_frac ?? "–"}</div>` +
+          (stats.missing_km ? `<div style="color:#999">越界 ${stats.missing_km} km</div>` : "");
+      }
+
+      map.on("load", async () => {
+        try {
+          const [geo, stats] = await Promise.all([
+            fetch("/tiles/shade.geojson").then((r) => (r.ok ? r.json() : Promise.reject(r.status))),
+            fetch("/tiles/shade.stats.json").then((r) => (r.ok ? r.json() : Promise.reject(null))),
+          ]);
+          map.addSource("shade", { type: "geojson", data: geo });
+          map.addLayer({
+            id: "shade-casing", type: "line", source: "shade",
+            paint: { "line-color": "#ffffff", "line-width": 5, "line-opacity": 0.9 },
+          });
+          map.addLayer({
+            id: "shade", type: "line", source: "shade",
+            layout: { "line-join": "round", "line-cap": "round" },
+            paint: {
+              "line-color": ["match", ["get", "bucket"],
+                "浓荫", COLORS["浓荫"], "中荫", COLORS["中荫"], "疏荫", COLORS["疏荫"],
+                "无荫", COLORS["无荫"], "缺数据", COLORS["缺数据"], "#666666"],
+              "line-width": 3,
+              "line-opacity": 0.85,
+            },
+          });
+          renderStats(stats);
+          // 缩放到林荫数据范围（全走廊）
+          const bnds = new maplibregl.LngLatBounds();
+          for (const f of geo.features || []) {
+            for (const c of f.geometry.coordinates) bnds.extend(c);
+          }
+          map.fitBounds(bnds, { padding: 40 });
+        } catch (err) {
+          const msg = err === 404
+            ? "shade.geojson 未生成——先跑 ./scripts/build-treecover.sh --download"
+            : `加载失败（${err}）：确认 ./scripts/run.sh 已起服务`;
+          document.getElementById("stats").innerHTML = `<div class="total" style="color:#b23">${msg}</div>`;
+        }
+      });
+    </script>
+  </body>
+</html>

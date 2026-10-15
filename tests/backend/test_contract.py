@@ -29,11 +29,11 @@ TRIP_KEYS = {"id", "name", "note", "start", "end", "tags", "created_epoch", "upd
 DASH_STATS_KEYS = {"cities_lit", "cities", "places", "visits", "media", "media_pending", "label_stats"}
 # M4 路书（ADR-0008）
 ROUTEBOOK_HEADER_KEYS = {
-    "id", "name", "mode", "preset", "mileage_km", "mileage_manual", "geometry",
-    "created_epoch", "updated_epoch",
+    "id", "name", "mode", "mileage_km", "mileage_manual", "duration_min", "geometry",
+    "manual_segments", "loop", "loop_center", "created_epoch", "updated_epoch",
 }
 ROUTEBOOK_KEYS = ROUTEBOOK_HEADER_KEYS | {"points", "stops"}
-POINT_KEYS = {"id", "name", "lat", "lng", "pos_kind", "stop_type", "stop_name", "stop_note"}
+POINT_KEYS = {"id", "seq", "name", "lat", "lng", "pos_kind", "stop_type", "stop_name", "stop_note"}
 STOP_KEYS = {"id", "name", "lat", "lng", "pos_kind", "stop_type", "stop_note"}
 
 # 种子数据规模（seed.py 校验后的基准值）
@@ -350,9 +350,9 @@ def test_routebooks_contract(client):
     # PATCH：头部字段 + 替换点集
     patched = client.patch(
         f"/api/routebooks/{book['id']}",
-        json={"name": "成都骑行路线", "preset": "greenway", "mileage_km": 126.4},
+        json={"name": "成都骑行路线", "mileage_km": 126.4},
     ).json()
-    assert patched["name"] == "成都骑行路线" and patched["preset"] == "greenway"
+    assert patched["name"] == "成都骑行路线"
     assert patched["mileage_km"] == 126.4 and patched["mileage_manual"] is True
 
     patched2 = client.patch(

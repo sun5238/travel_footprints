@@ -42,7 +42,7 @@ def test_recalc_refuses_to_clobber_override(archive_with_graph: Archive):
 
 def test_switch_back_to_engine_then_recalc(archive_with_graph: Archive):
     book = archive_with_graph.create_routebook(
-        "骑行", mode="cycling", preset="balanced", points=[S, E]
+        "骑行", mode="cycling", points=[S, E]
     )
     archive_with_graph.update_routebook(
         book["id"],

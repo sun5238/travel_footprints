@@ -7,4 +7,4 @@ cd "$(dirname "$0")/../backend"
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8000}"
 
-exec env PYTHONPATH=.:../.pylibs python3 -m uvicorn travel.main:app --host "$HOST" --port "$PORT"
+exec env PYTHONPATH=.:../.pylibs "${PYTHON:-python3}" -m uvicorn travel.main:app --host "$HOST" --port "$PORT"

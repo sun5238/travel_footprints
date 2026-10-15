@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 from sqlalchemy import select
 
@@ -50,19 +52,48 @@ def test_create_routebook_roundtrip(archive: Archive):
     assert len(listed) == 1 and listed[0]["id"] == book["id"]
     # 列表视图不携带嵌套点集（详情才有），但共享头部字段
     assert set(listed[0]) == {
-        "id", "name", "mode", "preset", "mileage_km", "mileage_manual", "geometry",
-        "created_epoch", "updated_epoch",
+        "id", "name", "mode", "mileage_km", "mileage_manual", "duration_min", "geometry",
+        "manual_segments", "loop", "loop_center", "created_epoch", "updated_epoch",
     }
 
 
 def test_create_routebook_defaults(archive: Archive):
     book = archive.create_routebook("空路书")
     assert book["mode"] == "driving"
-    assert book["preset"] == "balanced"
     assert book["mileage_km"] is None
     assert book["mileage_manual"] is False
     assert book["geometry"] == {"source": "engine", "geojson": None}
     assert book["points"] == [] and book["stops"] == []
+    assert book["loop"] is False and book["loop_center"] is None
+
+
+def test_routebook_loop_fields_roundtrip(archive: Archive):
+    """环线标记 + 环绕中心（JSON）随 create/PATCH 落库、序列化回已解析对象。"""
+    center = {"name": "黑龙滩", "lat": 30.035, "lng": 104.125}
+    book = archive.create_routebook(
+        "环湖", mode="cycling", loop=True, loop_center=json.dumps(center)
+    )
+    assert book["loop"] is True
+    assert book["loop_center"] == center
+
+    got = archive.get_routebook(book["id"])
+    assert got["loop"] is True and got["loop_center"] == center
+
+    # PATCH：更新中心 + 关掉环线（False 不是 None，能落库）
+    updated = archive.update_routebook(
+        book["id"],
+        {"loop": False, "loop_center": json.dumps({"name": "西湖", "lat": 30.24, "lng": 120.15})},
+    )
+    assert updated["loop"] is False
+    assert updated["loop_center"]["name"] == "西湖"
+
+    # 空串哨兵 = 清除中心（PATCH 无法送 null）
+    cleared = archive.update_routebook(book["id"], {"loop_center": ""})
+    assert cleared["loop_center"] is None
+
+    # 缺坐标的 JSON → 视为无中心
+    bogus = archive.update_routebook(book["id"], {"loop_center": json.dumps({"name": "x"})})
+    assert bogus["loop_center"] is None
 
 
 def test_create_routebook_invalid_mode(archive: Archive):
@@ -81,9 +112,9 @@ def test_create_routebook_invalid_point_value(archive: Archive, field: str):
 def test_update_routebook_fields(archive: Archive):
     book = archive.create_routebook("旧名", mode="driving")
     updated = archive.update_routebook(
-        book["id"], {"name": "新名", "preset": "scenic", "mileage_km": 88.5}
+        book["id"], {"name": "新名", "mileage_km": 88.5}
     )
-    assert updated["name"] == "新名" and updated["preset"] == "scenic"
+    assert updated["name"] == "新名"
     assert updated["mileage_km"] == 88.5 and updated["mileage_manual"] is True
     assert archive.get_routebook(book["id"])["name"] == "新名"
 

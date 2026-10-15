@@ -65,19 +65,27 @@ def _tables(db: Path) -> set[str]:
     return names
 
 
+def _columns(db: Path, table: str) -> set[str]:
+    conn = sqlite3.connect(db)
+    cols = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+    conn.close()
+    return cols
+
+
 def test_fresh_root_is_v3_with_routebook_tables(data_root):
     archive = Archive(data_root)
     archive.close()
     db = data_root / "travel.db"
-    assert _version(db) == 3
+    assert _version(db) == 7
     assert {"routebook", "route_point", "route_stop"} <= _tables(db)
+    assert {"loop", "loop_center"} <= _columns(db, "routebook")
 
 
 def test_v2_opens_and_migrates_to_v3_with_data_intact(data_root):
     _make_v2_db(data_root)
     archive = Archive(data_root)
 
-    assert _version(data_root / "travel.db") == 3
+    assert _version(data_root / "travel.db") == 7
     assert {"routebook", "route_point", "route_stop"} <= _tables(data_root / "travel.db")
 
     trips = archive.list_trips()
@@ -93,6 +101,6 @@ def test_reopen_is_idempotent(data_root):
     _make_v2_db(data_root)
     Archive(data_root).close()
     second = Archive(data_root)  # 再开不应重复迁移/报错
-    assert _version(data_root / "travel.db") == 3
+    assert _version(data_root / "travel.db") == 7
     assert len(second.list_trips()) == 1
     second.close()

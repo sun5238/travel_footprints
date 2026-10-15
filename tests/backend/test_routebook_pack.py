@@ -22,8 +22,7 @@ def _book_dict() -> dict:
         "id": 1,
         "name": "成都骑行",
         "mode": "cycling",
-        "preset": "greenway",
-        "mileage_km": 12.3,
+                "mileage_km": 12.3,
         "mileage_manual": False,
         "geometry": {
             "source": "engine",
@@ -52,11 +51,11 @@ def test_write_read_roundtrip(tmp_path):
     data = read_routebook_zip(dest)
     assert data["name"] == "成都骑行"
     assert data["mode"] == "cycling"
-    assert data["preset"] == "greenway"
     assert data["mileage_km"] == 12.3 and data["mileage_manual"] is False
     assert data["geometry_json"] is not None
     assert data["points"][1]["stop_type"] == "scene"
     assert data["stops"][0]["stop_type"] == "charging"
+    assert data["loop"] is False and data["loop_center"] is None
 
 
 def test_zip_layout(tmp_path):
@@ -108,25 +107,39 @@ def test_read_rejects_missing_name(tmp_path):
 
 def test_export_import_roundtrip_new_book(archive_with_graph: Archive):
     book = archive_with_graph.create_routebook(
-        "骑行", mode="cycling", preset="greenway", points=[S, E], stops=[STOP]
+        "骑行", mode="cycling", points=[S, E], stops=[STOP]
     )
     archive_with_graph.recalc_routebook(book["id"])
     dest = archive_with_graph.export_routebook(book["id"])
     created = archive_with_graph.import_routebook(dest)
     assert created["id"] != book["id"]
     assert created["name"] == "骑行"
-    assert created["mode"] == "cycling" and created["preset"] == "greenway"
+    assert created["mode"] == "cycling"
     assert created["geometry"]["source"] == "engine"
     assert created["geometry"]["geojson"] is not None
-    # greenway 档重算取绿道线（9km 长线），导入后里程精确还原
-    assert created["mileage_km"] == 9.0 and created["mileage_manual"] is False
+    # 导出/导入精确还原里程与预估时间（与源书一致）
+    src = archive_with_graph.get_routebook(book["id"])
+    assert created["mileage_km"] == src["mileage_km"] and created["mileage_manual"] is False
+    assert created["duration_min"] == src["duration_min"]
     assert len(created["stops"]) == 1 and created["stops"][0]["stop_type"] == "charging"
     assert len(archive_with_graph.list_routebooks()) == 2
 
 
+def test_export_import_preserves_loop(archive_with_graph: Archive):
+    """环线标记 + 环绕中心随 zip 导出/导入保留（反推已删，避免降级成普通线）。"""
+    center = {"name": "黑龙滩", "lat": 30.035, "lng": 104.125}
+    book = archive_with_graph.create_routebook(
+        "环湖", mode="cycling", points=[S], loop=True, loop_center=json.dumps(center)
+    )
+    dest = archive_with_graph.export_routebook(book["id"])
+    created = archive_with_graph.import_routebook(dest)
+    assert created["loop"] is True
+    assert created["loop_center"] == center
+
+
 def test_import_same_name_does_not_overwrite(archive_with_graph: Archive):
     book = archive_with_graph.create_routebook(
-        "骑行", mode="cycling", preset="balanced", points=[S, E]
+        "骑行", mode="cycling", points=[S, E]
     )
     archive_with_graph.recalc_routebook(book["id"])
     dest = archive_with_graph.export_routebook(book["id"])

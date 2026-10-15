@@ -35,8 +35,28 @@ _KNOWN_MISSING = {
     "source", "line", "nav", "mileageKm", "mileageManual", "drawMode",
     "overrideGeo", "error", "dirty",
     "posKind", "hasCoords", "stopType", "stopName", "stopNote",
-    # m.remove() 是 MapLibre Marker 方法名，不是数据字段
-    "remove",
+    # m.remove() / m.flyTo() 是 MapLibre Map/Marker 方法名，不是数据字段
+    "remove", "flyTo",
+    # 路书编辑器前端本地态：地名匹配候选 + 当前城市作用域 + 在线候选 display 提示
+    # （candidates 来自 /api/geocode 返回但那端点真实联网不稳定不入 universe；cityId 是前端态）
+    # searching 是"在线搜索中"临时态；getLngLat / setDraggable 是 MapLibre Marker 方法（同 remove/flyTo）
+    # m 是前端 rbMarkers 数组元素结构 {id, m}（Marker 实例），非后端字段
+    "candidates", "cityId", "display", "searching", "getLngLat", "setDraggable", "m",
+    # manualSegments 前端 camel 本地态（后端 snake manual_segments 已入 universe）
+    "manualSegments",
+    # 备选路线临时预览态（routeCandidates=[{line,distanceKm}]、selectedCandidateIdx）、
+    # 候选线 GeoJSON feature 属性 candIdx、候选卡片本地态 distanceKm——都是前端本地/临态。
+    # distance_km：/alternatives 候选真实返回字段，但 seeded 环境无路网图触不到该端点→不入 universe。
+    "routeCandidates", "selectedCandidateIdx", "distanceKm", "candIdx", "loopMode", "loopCenter", "distance_km",
+    # 海拔剖面端点键：后端 elevation_profile() 必定返回（无高程时 ele=null）；
+    # seeded 测试环境无路网图 → 探针端点非 200 无法入 universe，故白名单登记。
+    "profile", "d_km", "ele", "total_km", "ascent_m", "avg_slope_pct", "max_slope_pct",
+    "elevSvgHtml", "svg", "text",
+    # 爬坡单元（climbs[]）键：同上，探针端点不可达 → 白名单。
+    "climbs", "d0_km", "d1_km", "len_km", "asc_m", "avg_grade_pct", "max_grade_pct", "level",
+    # 预估时间：后端候选/规划响应为 snake(time_min)，前端本地态为 camel(timeMin/durationMin)；
+    # 探针端点非 200 → universe 收不到 → 白名单登记。
+    "time_min", "timeMin", "durationMin",
 }
 
 
@@ -83,10 +103,23 @@ def _response_key_universe(client) -> set[str]:
         probes.append(client.get(f"/api/trips/{first_trip_id}/legs").json())
     # M4 路书：临时建一本抓列表+详情（含 points/stops/geometry 形状），随后删掉保持种子干净
     probe_book_id = None
-    created = client.post("/api/routebooks", json={"name": "探针路书"}).json()
+    created = client.post(
+        "/api/routebooks",
+        json={
+            "name": "探针路书",
+            "points": [
+                {"name": "甲", "lat": 30.6, "lng": 104.0, "pos_kind": "exact"},
+                {"name": "乙", "lat": 30.5, "lng": 104.1, "pos_kind": "exact"},
+            ],
+        },
+    ).json()
     probe_book_id = created["id"]
     probes.append(client.get("/api/routebooks").json())
     probes.append(client.get(f"/api/routebooks/{probe_book_id}").json())
+    # 海拔/坡度剖面端点（在线采样失败时 ele 为 null 但键仍存在）
+    ep = client.get(f"/api/routebooks/{probe_book_id}/elevation-profile")
+    if ep.status_code == 200:
+        probes.append(ep.json())
     for probe in probes:
         walk(probe)
     if probe_book_id is not None:

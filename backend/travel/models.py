@@ -105,6 +105,7 @@ class RouteBook(Base):
     """路书（M4 规划，独立模块；暂不关联 trip/visit，见 ADR-0008）。
 
     geometry_source: engine | override（引擎生成 / 用户覆盖手画线）
+    manual_segments: 段级手绘——引擎基线上某相邻途经点对用户手绘过，重算保留该段
     """
 
     __tablename__ = "routebook"
@@ -112,11 +113,18 @@ class RouteBook(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(Text)
     mode: Mapped[str] = mapped_column(Text, default="driving")  # driving | cycling | walking
-    preset: Mapped[str] = mapped_column(Text, default="balanced")  # balanced | scenic | fast
     mileage_km: Mapped[float | None] = mapped_column(Float, nullable=True)
     mileage_manual: Mapped[bool] = mapped_column(Boolean, default=False)
+    # 预估骑行/行驶时间（分钟）：随规划/改线刷新（物理时间 = 距离/类别速度，不含性格权重）。
+    duration_min: Mapped[float | None] = mapped_column(Float, nullable=True)
     geometry_source: Mapped[str] = mapped_column(Text, default="engine")
     geometry_json: Mapped[str | None] = mapped_column(Text, nullable=True)  # GeoJSON LineString
+    # 段级手绘覆盖：JSON { "<minPointId>:<maxPointId>": {a,b,line} }。重算保留手绘段。
+    manual_segments: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 环线模式（显式存储，回载不再由几何首尾闭合推断）。
+    loop: Mapped[bool] = mapped_column(Boolean, default=False)
+    # 环绕中心（环要包围的湖心/景区中心，可无路网）：JSON {name,lat,lng}，无则 NULL。
+    loop_center: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_epoch: Mapped[float] = mapped_column(Float, default=_now_epoch)
     updated_epoch: Mapped[float] = mapped_column(Float, default=_now_epoch)
 

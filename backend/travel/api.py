@@ -2,13 +2,26 @@
 
 from __future__ import annotations
 
+import threading
+import uuid
 from pathlib import Path
+from typing import Any
 
-from fastapi import APIRouter, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse
 
+from . import tilebuild as tilebuild
+from . import tileserver as tileserver
 from .config import DEFAULT_TIMEZONE
+from .geocode import geocode as geocode_online
 from .parser import parse_text
+from .region_acquirers import (
+    RegionUnavailable,
+    _http_download,
+    acquire_region,
+    build_spec,
+    resolve_extract,
+)
 from .schemas import (
     CityIn,
     LegIn,
@@ -17,8 +30,14 @@ from .schemas import (
     ParseIn,
     PlaceIn,
     PlacePatch,
+    RegionEnsureIn,
     RouteBookIn,
     RouteBookPatch,
+    RouteLoopIn,
+    RoutePlanIn,
+    RouteProfileIn,
+    TileEnsureIn,
+    TilePlanIn,
     TripIn,
     TripPatch,
     VisitIn,
@@ -127,6 +146,69 @@ def list_places(
     lit: bool = False,
 ) -> list[dict[str, object]]:
     return _archive(request).list_places(city_id=city_id, kind=kind, lit_only=lit)
+
+
+@router.get("/geoip")
+async def geoip(request: Request) -> dict[str, object] | None:
+    """按出口 IP 定位城市（匿名无 key，DESIGN §9 边界内）。失败/超时返回 None。
+
+    Returns: {city, region, country, lat, lng, ip} | None
+    """
+    from .geocode import ip_geo
+
+    return await ip_geo()
+
+
+@router.get("/nearest-road")
+def nearest_road(request: Request, lat: float, lng: float, mode: str = "driving") -> dict[str, object] | None:
+    """点击坐标 → 最近的路网边（这条道路）。返回 {u,v,category,distance} | 无路网 → 400。"""
+    from .routing import nearest_edge
+
+    archive = _archive(request)
+    if archive._routing_graph is None:
+        archive._routing_graph = archive._load_routing_pack()
+    graph = archive._routing_graph
+    if graph is None:
+        raise HTTPException(status_code=400, detail="未配置路网图（请先建区域路网包）")
+    hit = nearest_edge(graph, lat, lng, mode)
+    if hit is None:
+        raise HTTPException(status_code=400, detail="该模式下无可走道路（可能断网/无路网数据）")
+    return hit
+
+
+@router.get("/reversegeocode")
+async def reversegeocode(request: Request, lat: float, lng: float) -> dict[str, object] | None:
+    """逆地理编码：坐标 → 附近地名/邮政地址（匿名，DESIGN §9 边界内）。失败返回 None。
+
+    Returns: {name, display, address} | None
+    """
+    from .geocode import reverse_geocode
+
+    return await reverse_geocode(lat, lng)
+
+
+@router.get("/geocode")
+async def geocode(
+    request: Request, q: str, city_id: int | None = None, city_hint: str | None = None
+) -> list[dict[str, object]]:
+    """匿名在线地理编码：Nominatim + Photon 并行查地名 → 坐标（DESIGN §9 边界内，无账号外发）。
+
+    q: 用户输入的地名（可含城市前缀消歧，如"都江堰南桥"）。
+    city_id: 当前路书所选本地城市 id（非强制约束；与 city_hint 二选一，name 优先用）。
+    city_hint: 城市名提示（如"都江堰"——即使该城市不在本地 cities 表，也要限定搜索范围，
+               避免无城市限定把独特/同名地名错匹配到全国别处）。
+    Returns: [{name, display, lat, lng, source, sources[]}] —— 失败/超时返回 []
+    """
+    hint = city_hint
+    if hint is None and city_id is not None:
+        try:
+            c = _archive(request).get_city(city_id)
+            if c and c.get("name"):
+                hint = c["name"]
+        except Exception:
+            # 取城市名仅作提示，失败不阻塞地理编码
+            hint = None
+    return await geocode_online(q, hint)
 
 
 @router.post("/places", status_code=201)
@@ -300,9 +382,10 @@ def create_routebook(payload: RouteBookIn, request: Request) -> dict[str, object
         return _archive(request).create_routebook(
             payload.name,
             mode=payload.mode,
-            preset=payload.preset,
             points=[p.model_dump() for p in payload.points],
             stops=[s.model_dump() for s in payload.stops],
+            loop=payload.loop,
+            loop_center=payload.loop_center,
         )
     except ValueError as exc:
         raise _bad(exc) from exc
@@ -326,13 +409,419 @@ def update_routebook(routebook_id: int, payload: RouteBookPatch, request: Reques
         raise _bad(exc) from exc
 
 
-@router.post("/routebooks/{routebook_id}/recalc")
-def recalc_routebook(routebook_id: int, request: Request) -> dict[str, object]:
-    """途经点/模式/档位变更 → 重算引擎线（S3）。"""
+@router.get("/routebooks/{routebook_id}/elevation-profile")
+def route_elevation_profile(routebook_id: int, request: Request) -> dict[str, object]:
+    """整条路线海拔剖面 + 爬坡单元（海拔曲线/爬坡单元列表源）。本地 DEM 优先，无则在线。"""
     try:
-        return _archive(request).recalc_routebook(routebook_id)
+        from .store import elevation_profile as _elev_profile
+
+        return _elev_profile(_archive(request), routebook_id)
     except ValueError as exc:
         raise _bad(exc) from exc
+
+
+@router.get("/routebooks/{routebook_id}/segments-metrics")
+def route_segments_metrics(routebook_id: int, request: Request) -> dict[str, object]:
+    """赛段指标（环法式）：按相邻途经点切段，返回各段距离/爬升/坡度/难度 + 汇总。"""
+    try:
+        from .store import segments_metrics as _seg_metrics
+
+        return _seg_metrics(_archive(request), routebook_id)
+    except ValueError as exc:
+        raise _bad(exc) from exc
+
+
+@router.post("/routebooks/{routebook_id}/recalc")
+def recalc_routebook(
+    routebook_id: int,
+    request: Request,
+    mode: str | None = None,
+) -> dict[str, object]:
+    """途经点/模式变更 → 重算引擎线（S3）。
+
+    mode 可选：传入则覆盖本次算路模式（不传则用 book 当前值）。前端改模式已即时
+    PATCH 落库，这里收下作双保险——避免用户改模式后没保存就重算回退默认。
+    """
+    try:
+        return _archive(request).recalc_routebook(routebook_id, mode=mode)
+    except ValueError as exc:
+        raise _bad(exc) from exc
+
+
+@router.post("/routebooks/{routebook_id}/alternatives")
+def routebook_alternatives(
+    routebook_id: int,
+    request: Request,
+    mode: str | None = None,
+    count: int = Query(default=3, ge=1, le=5),
+) -> dict[str, object]:
+    """生成 N 条备选路线（按性格各算一条，允许共用路段，仅预览不落库）。
+
+    返回 {"candidates": [{"line": …LineString, "distance_km": …, "time_min": …}]}。
+    override 书 / 无路网图 / 坐标点不足 → 400。
+    """
+    try:
+        candidates = _archive(request).alternate_routes(
+            routebook_id, mode=mode, count=count
+        )
+    except ValueError as exc:
+        raise _bad(exc) from exc
+    return {"candidates": candidates}
+
+
+@router.post("/planner/plan")
+def plan_draft(payload: RoutePlanIn, request: Request) -> dict[str, object]:
+    """无状态规划（草稿/已存在共用）：按请求的途经点/停靠/手绘段算一条引擎线，**不落库**。
+
+    返回 {"line": LineString, "distance_km"}。无路网图 / 坐标点不足 → 400。
+    """
+    try:
+        archive = _archive(request)
+        return archive.plan_draft(
+            [p.model_dump() for p in payload.points],
+            [s.model_dump() for s in payload.stops],
+            payload.manual_segments,
+            mode=payload.mode,
+        )
+    except ValueError as exc:
+        raise _bad(exc) from exc
+
+
+@router.post("/planner/alternatives")
+def plan_draft_alternatives(
+    payload: RoutePlanIn,
+    request: Request,
+    count: int = Query(default=3, ge=1, le=5),
+) -> dict[str, object]:
+    """无状态备选（草稿/已存在共用，不落库）。返回 {"candidates": [{line, distance_km, time_min}]}。"""
+    try:
+        archive = _archive(request)
+        candidates = archive.plan_draft_alternatives(
+            [p.model_dump() for p in payload.points],
+            [s.model_dump() for s in payload.stops],
+            payload.manual_segments,
+            mode=payload.mode,
+            count=count,
+        )
+    except ValueError as exc:
+        raise _bad(exc) from exc
+    return {"candidates": candidates}
+
+
+@router.post("/planner/profile")
+def plan_draft_profile(payload: RouteProfileIn, request: Request) -> dict[str, object]:
+    """无状态海拔剖面 + 爬坡单元（草稿/已存在共用，不落库）：按 line 坐标采样（本地 DEM 优先）。
+
+    返回形状与 /routebooks/{id}/elevation-profile 一致。坐标不足 → 400。
+    """
+    try:
+        return _archive(request).profile_from_line(payload.line)
+    except ValueError as exc:
+        raise _bad(exc) from exc
+
+
+@router.post("/planner/route-slope")
+def plan_draft_route_slope(payload: RouteProfileIn, request: Request) -> dict[str, object]:
+    """把路线拆成 ~120m 小段并给每段坡度%（用**本地** DEM，不走在线）。
+
+    前端据此给规划出的路线按坡度着色（绿缓→红陡）。坐标不足/缺 DEM → 400。
+    """
+    line = payload.line or {}
+    coords = line.get("coordinates") or []
+    if len(coords) < 2:
+        raise _bad(ValueError("line.coordinates 至少 2 个点"))
+    archive = _archive(request)
+    tiles = archive.root / "tmp" / "terrain_zxy"
+    if not tiles.exists():
+        raise _bad(ValueError("缺本地 DEM 瓦片，先跑 ./scripts/build-terrain.sh --download"))
+    from .slope import route_grades
+
+    return {"segments": route_grades([coords], tiles, step_m=120.0)}
+
+
+@router.post("/planner/loop")
+def plan_draft_loop(payload: RouteLoopIn, request: Request) -> dict[str, object]:
+    """无状态环线规划（环线模式，不落库）：锚点 + 可选环绕中心/途经点 → 闭合环候选列表。
+
+    center 带坐标 → 包围该点的最小环（绕景区/环湖）；否则无途经点=现成环、有途经点=闭合链。
+    返回 {"candidates": [{line, distance_km, time_min}]}（闭合线；无环 → 空列表）。
+    锚点缺坐标 / 无路网图 → 400。
+    """
+    try:
+        candidates = _archive(request).loop_draft(
+            payload.anchor.model_dump(),
+            [w.model_dump() for w in payload.waypoints],
+            [s.model_dump() for s in payload.stops],
+            payload.manual_segments,
+            mode=payload.mode,
+            center=payload.center.model_dump() if payload.center else None,
+        )
+    except ValueError as exc:
+        raise _bad(exc) from exc
+    return {"candidates": candidates}
+
+
+# ---- 切城市取数：ensure 区域产物（线程任务 + 轮询进度，PBF 优先、Overpass 降级） ----
+_REGION_JOBS: dict[str, dict[str, Any]] = {}
+_REGION_JOBS_LOCK = threading.Lock()
+
+
+def _region_job_worker(job_id: str, archive: Archive, city: dict[str, Any]) -> None:
+    def progress(msg: str, frac: float) -> None:
+        with _REGION_JOBS_LOCK:
+            job = _REGION_JOBS.get(job_id)
+            if job is not None:
+                job["message"], job["progress"] = msg, frac
+
+    try:
+        # 先在后台解析目标（Geofabrik index fetch 可能慢到 ~30s，不阻塞 POST）
+        progress("解析目标区域（Geofabrik 索引）…", 0.05)
+        spec = build_spec(city)
+        products = acquire_region(spec, archive.root, progress=progress)
+        archive.region_id = spec.city_id  # 切到该规划区域 → 后续 /planner 读 regions/<id>/pack.json
+        with _REGION_JOBS_LOCK:
+            job = _REGION_JOBS.get(job_id)
+            if job is not None:
+                job.update(
+                    {
+                        "state": "done",
+                        "source": products.source,
+                        "pack_ready": bool(products.pack_path and products.pack_path.exists()),
+                        "tiles_ready": bool(products.tiles_path),
+                        "tiles_error": products.tiles_error,
+                    }
+                )
+    except RegionUnavailable as exc:
+        with _REGION_JOBS_LOCK:
+            job = _REGION_JOBS.get(job_id)
+            if job is not None:
+                job.update({"state": "failed", "message": str(exc)})
+    except Exception as exc:  # 兜底
+        with _REGION_JOBS_LOCK:
+            job = _REGION_JOBS.get(job_id)
+            if job is not None:
+                job.update({"state": "failed", "message": f"取数异常: {exc}"})
+
+
+@router.post("/regions/ensure")
+def region_ensure(payload: RegionEnsureIn, request: Request) -> dict[str, str]:
+    """切城市取数：确保该城市规划区域产物就绪（PBF 优先、Overpass 降级），异步任务 + 轮询进度。
+
+    解析与取数都在后台线程；POST 立即返回 job_id。完成后把 Archive.region_id 切到该区域，
+    后续 /planner 读 regions/<city>/pack.json。
+    """
+    city = payload.city.model_dump()
+    if not (city.get("lat") and city.get("lng")):
+        raise _bad(ValueError("城市缺坐标"))
+    job_id = uuid.uuid4().hex[:12]
+    with _REGION_JOBS_LOCK:
+        _REGION_JOBS[job_id] = {"state": "running", "message": "排队…", "progress": 0.0}
+    threading.Thread(
+        target=_region_job_worker, args=(job_id, _archive(request), city), daemon=True
+    ).start()
+    return {"job_id": job_id}
+
+
+@router.get("/regions/ensure/{job_id}")
+def region_ensure_status(job_id: str, request: Request) -> dict[str, object]:
+    with _REGION_JOBS_LOCK:
+        job = _REGION_JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return {
+        "state": job["state"],
+        "message": job.get("message") or "",
+        "progress": job.get("progress") or 0.0,
+        "source": job.get("source"),
+        "pack_ready": bool(job.get("pack_ready")),
+        "tiles_ready": bool(job.get("tiles_ready")),
+        "tiles_error": job.get("tiles_error"),
+    }
+
+
+# ---- 底图矢量瓦片：多区域并集 + 出框静默补切/按需下载 ----
+# 同 grid cell 去重：cell → 在途 job_id（一次只跑一个；重复请求只订阅）
+_TILES_INFLIGHT: dict[str, str] = {}
+_TILES_INFLIGHT_LOCK = threading.Lock()
+
+
+def _bbox_contains(outer: list[float] | tuple[float, ...], inner: tuple[float, ...]) -> bool:
+    """(s,w,n,e) 包含判定。"""
+    return outer[0] <= inner[0] and outer[1] <= inner[1] and outer[2] >= inner[2] and outer[3] >= inner[3]
+
+
+def _tiles_job_set(job_id: str, **fields: Any) -> None:
+    with _REGION_JOBS_LOCK:
+        job = _REGION_JOBS.get(job_id)
+        if job is not None:
+            job.update(fields)
+
+
+def _claim_cells(cells: list[str], job_id: str) -> tuple[list[str], str | None]:
+    """占用尚未在途的格；返回 (占到的格, 若全在途则已有 job_id)。"""
+    with _TILES_INFLIGHT_LOCK:
+        free = [c for c in cells if c not in _TILES_INFLIGHT]
+        if not free:
+            return [], _TILES_INFLIGHT.get(cells[0])
+        for c in free:
+            _TILES_INFLIGHT[c] = job_id
+        return free, None
+
+
+def _release_cells(cells: list[str]) -> None:
+    with _TILES_INFLIGHT_LOCK:
+        for c in cells:
+            _TILES_INFLIGHT.pop(c, None)
+
+
+def _resolve_pbf(root: Path, bbox: tuple[float, float, float, float]) -> tuple[str | None, Path | None]:
+    """按 bbox 中心解析 Geofabrik extract；返回 (url, 本地 pbf 路径)。"""
+    props = resolve_extract((bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2)
+    url = ((props or {}).get("urls") or {}).get("pbf")
+    if not url:
+        return None, None
+    url_path = url.split("//", 1)[-1]
+    return url, root / "pbf" / url_path.lstrip("/")
+
+
+def _tiles_job_worker(
+    job_id: str, root: Path, bbox: tuple[float, float, float, float], cells: list[str], allow_download: bool
+) -> None:
+    def progress(msg: str, frac: float) -> None:
+        _tiles_job_set(job_id, message=msg, progress=frac)
+
+    try:
+        url, pbf = _resolve_pbf(root, bbox)
+        if pbf is None:
+            _tiles_job_set(job_id, state="failed", message="无法解析该区域的 PBF extract（索引不可达）")
+            return
+        if not pbf.exists():
+            if not allow_download:
+                _tiles_job_set(
+                    job_id,
+                    state="needs_download",
+                    message="本地无该区域底图数据，需下载",
+                    pbf_url=url,
+                    progress=0.0,
+                )
+                return
+            progress("下载区域 PBF…", 0.1)
+            _http_download(pbf, url, progress)
+        # 低档缺则顺带切（持久）
+        province = tilebuild._province_from_pbf(pbf)
+        low = root / "regions" / f"{province}_low.pmtiles"
+        if not low.exists():
+            progress("切省低档（z0–10）…", 0.4)
+            tilebuild.slice_pbf(pbf, low, bbox=None, maxzoom=tilebuild.LOW_MAXZOOM)
+            tilebuild._make_low_manifest_entry(root, low, pbf, "cycling", tilebuild.LOW_MAXZOOM)
+        n = len(cells)
+        for i, cell in enumerate(cells):
+            target = root / "tmp" / "tiles_hi" / f"{cell}.pmtiles"
+            if not target.exists():
+                progress(f"切 {cell}（z11–16）…", 0.5 + 0.5 * i / max(1, n))
+                s, w, nt, e = tilebuild.cell_bounds(cell)
+                tilebuild.slice_pbf(pbf, target, bbox=(w, s, e, nt), maxzoom=tilebuild.HIGH_MAXZOOM)
+            tileserver.record_temp_use(cell)
+        tileserver.enforce_temp_cap(root, keep_cells=set(cells))
+        _tiles_job_set(job_id, state="done", message="底图就绪", progress=1.0)
+    except Exception as exc:  # 切片/下载异常均非致命（底图留白可重试）
+        _tiles_job_set(job_id, state="failed", message=f"底图切片失败: {exc}")
+    finally:
+        _release_cells(cells)
+
+
+@router.get("/tiles/coverage")
+def tiles_coverage(request: Request) -> dict[str, object]:
+    """当前并集覆盖（持久低档 + 会话临时高档）+ 总 bounds。"""
+    return tileserver.read_coverage(_archive(request).root)
+
+
+@router.post("/tiles/plan")
+def tiles_plan(payload: TilePlanIn, request: Request) -> dict[str, object]:
+    """底图只读规划：该 bbox 是否已覆盖、缺不缺本地 PBF、会切哪些格。"""
+    root = _archive(request).root
+    if payload.bbox is None:
+        return {
+            "covered": True, "pbf_present": True, "covered_by_existing_pbf": True,
+            "pbf_url": None, "est_bytes": None, "cells": [],
+        }
+    bbox = tuple(float(v) for v in payload.bbox[:4])
+    cov = tileserver.read_coverage(root)
+    ub = cov.get("bounds")
+    covered = bool(ub and _bbox_contains(ub, bbox))
+    props = resolve_extract((bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2)
+    url = ((props or {}).get("urls") or {}).get("pbf")
+    pbf_present = False
+    if url:
+        pbf = root / "pbf" / url.split("//", 1)[-1].lstrip("/")
+        pbf_present = pbf.exists()
+    est_bytes = (props or {}).get("size")
+    return {
+        "covered": covered,
+        "pbf_present": pbf_present,
+        "covered_by_existing_pbf": pbf_present,
+        "pbf_url": url,
+        "est_bytes": est_bytes,
+        "cells": tilebuild.cells_of_bbox(bbox),
+    }
+
+
+@router.post("/tiles/ensure")
+def tiles_ensure(payload: TileEnsureIn, request: Request) -> dict[str, object]:
+    """底图按需补切（异步任务）。本地 PBF 覆盖 → 静默切；缺 PBF 且 allow_download=false → needs_download。"""
+    root = _archive(request).root
+    if len(payload.bbox) < 4:
+        raise _bad(ValueError("bbox 需 4 个数：south,west,north,east"))
+    bbox = tuple(float(v) for v in payload.bbox[:4])
+    cells = tilebuild.cells_of_bbox(bbox)
+    job_id = uuid.uuid4().hex[:12]
+    claimed, existing = _claim_cells(cells, job_id)
+    if not claimed:  # 该区域已有在途任务 → 只订阅，不重复切
+        return {"job_id": existing, "cells": cells, "deduped": True}
+    with _REGION_JOBS_LOCK:
+        _REGION_JOBS[job_id] = {"state": "running", "message": "排队…", "progress": 0.0}
+    threading.Thread(
+        target=_tiles_job_worker,
+        args=(job_id, root, bbox, claimed, payload.allow_download),
+        daemon=True,
+    ).start()
+    return {"job_id": job_id, "cells": cells, "deduped": False}
+
+
+@router.get("/tiles/ensure/{job_id}")
+def tiles_ensure_status(job_id: str, request: Request) -> dict[str, object]:
+    with _REGION_JOBS_LOCK:
+        job = _REGION_JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return {
+        "state": job["state"],
+        "message": job.get("message") or "",
+        "progress": job.get("progress") or 0.0,
+        "pbf_url": job.get("pbf_url"),
+    }
+
+
+@router.get("/tiles/{z}/{x}/{y}")
+def serve_region_tile(z: int, x: int, y: int, request: Request) -> Response:
+    """多区域并集 → 单张矢量瓦片（MVT）。
+
+    坐标结构非法 → 400；未覆盖（并集内无该瓦片）→ **204**（MapLibre 当空层，不刷控制台报错）；
+    命中 → MVT，浏览器缓存 ``max-age=86400``。
+    """
+    if z < 0 or z > 30:
+        raise _bad(ValueError("非法 zoom"))
+    n = 1 << z
+    if not (0 <= x < n and 0 <= y < n):
+        raise _bad(ValueError("非法瓦片坐标"))
+    data = tileserver.router_for(_archive(request).root).tile(z, x, y)
+    if data is None:
+        return Response(status_code=204)
+    return Response(
+        data,
+        media_type="application/vnd.mapbox-vector-tile",
+        headers={"Cache-Control": "max-age=86400"},
+    )
 
 
 @router.post("/routebooks/import", status_code=201)

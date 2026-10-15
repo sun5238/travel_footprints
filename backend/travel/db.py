@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from . import models
 from .config import DB_FILENAME
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 7
 
 # v1 -> v2（M2，见 import-draft.md §7）：
 #   独立 trail 表并入 visit（visit 自增轨迹增强列）后删除；transport_leg 增 price。
@@ -25,6 +25,38 @@ _V1_TO_V2_SQL = (
     "ALTER TABLE transport_leg ADD COLUMN price REAL",
 )
 
+# v3 -> v4（段级手绘）：routebook 加 manual_segments 列（JSON，途经点对手绘线）。
+# 用函数而非纯 SQL 串：SQLite 无 ADD COLUMN IF NOT EXISTS，需先查列存在避免重复迁移时报错。
+def _v3_to_v4(conn) -> None:
+    cols = {row[1] for row in conn.execute(text("PRAGMA table_info(routebook)"))}
+    if "manual_segments" not in cols:
+        conn.execute(text("ALTER TABLE routebook ADD COLUMN manual_segments TEXT"))
+
+
+# v4 -> v5（路书预估骑行时间）：routebook 加 duration_min 列（分钟）。
+def _v4_to_v5(conn) -> None:
+    cols = {row[1] for row in conn.execute(text("PRAGMA table_info(routebook)"))}
+    if "duration_min" not in cols:
+        conn.execute(text("ALTER TABLE routebook ADD COLUMN duration_min REAL"))
+
+
+# v5 -> v6（下线"档位"）：routebook 去掉 preset 列（选路性格改由备选提供）。
+def _v5_to_v6(conn) -> None:
+    cols = {row[1] for row in conn.execute(text("PRAGMA table_info(routebook)"))}
+    if "preset" in cols:
+        conn.execute(text("ALTER TABLE routebook DROP COLUMN preset"))
+
+
+# v6 -> v7（环线持久化）：routebook 加 loop（显式布尔，不再由几何闭合反推）+
+# loop_center（JSON {name,lat,lng}；环要包围的湖心/景区中心，可空）。不兼容旧数据、不回填。
+def _v6_to_v7(conn) -> None:
+    cols = {row[1] for row in conn.execute(text("PRAGMA table_info(routebook)"))}
+    if "loop" not in cols:
+        conn.execute(text("ALTER TABLE routebook ADD COLUMN loop BOOLEAN NOT NULL DEFAULT 0"))
+    if "loop_center" not in cols:
+        conn.execute(text("ALTER TABLE routebook ADD COLUMN loop_center TEXT"))
+
+
 # v2 -> v3（M4 路书，ADR-0008）：新增路书 + 途经点 + 线上停靠标注三张表（纯增量建表）。
 _V2_TO_V3_SQL = (
     """
@@ -32,7 +64,6 @@ _V2_TO_V3_SQL = (
         id INTEGER PRIMARY KEY,
         name TEXT NOT NULL,
         mode TEXT NOT NULL DEFAULT 'driving',
-        preset TEXT NOT NULL DEFAULT 'balanced',
         mileage_km REAL,
         mileage_manual BOOLEAN NOT NULL DEFAULT 0,
         geometry_source TEXT NOT NULL DEFAULT 'engine',
@@ -120,6 +151,18 @@ def _upgrade(conn, current: int) -> None:
             for statement in _V2_TO_V3_SQL:
                 conn.execute(text(statement))
             current = 3
+        elif current == 3:
+            _v3_to_v4(conn)
+            current = 4
+        elif current == 4:
+            _v4_to_v5(conn)
+            current = 5
+        elif current == 5:
+            _v5_to_v6(conn)
+            current = 6
+        elif current == 6:
+            _v6_to_v7(conn)
+            current = 7
         else:  # pragma: no cover - 防御：未知旧版本
             raise RuntimeError(f"不支持的 schema 版本起点: {current}")
         conn.execute(text("UPDATE schema_version SET version = :v"), {"v": current})

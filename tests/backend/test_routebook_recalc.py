@@ -23,7 +23,7 @@ def _latlngs(book, key="geometry"):
 
 def test_recalc_engine_line_defaults(archive_with_graph: Archive):
     book = archive_with_graph.create_routebook(
-        "骑行", mode="cycling", preset="balanced", points=[S, E]
+        "骑行", mode="cycling", points=[S, E]
     )
     assert book["geometry"]["source"] == "engine" and book["geometry"]["geojson"] is None
     assert book["mileage_km"] is None
@@ -35,22 +35,19 @@ def test_recalc_engine_line_defaults(archive_with_graph: Archive):
     assert recalced["mileage_km"] == 2.5
 
 
-def test_recalc_responds_to_preset_change(archive_with_graph: Archive):
+def test_recalc_records_estimated_duration(archive_with_graph: Archive):
+    # 重算落库同时刷新"预估骑行时间"（物理时间，不含性格权重）
     book = archive_with_graph.create_routebook(
-        "骑行", mode="cycling", preset="balanced", points=[S, E]
+        "骑行", mode="cycling", points=[S, E]
     )
-    archive_with_graph.update_routebook(book["id"], {"preset": "greenway"})
     recalced = archive_with_graph.recalc_routebook(book["id"])
-    # 绿道档位切换 → 重算换线（走更长但更绿的绿道）
-    assert _latlngs(recalced) == [
-        (30.0, 100.0), (30.0, 100.01), (30.0, 100.02), (30.0, 100.03),
-    ]
+    assert recalced["duration_min"] is not None and recalced["duration_min"] > 0
 
 
 def test_recalc_with_via_point_wires_through(archive_with_graph: Archive):
     # 途经点 G1（在绿道线上）：重算后线必经该点，里程随之
     book = archive_with_graph.create_routebook(
-        "骑行", mode="cycling", preset="balanced", points=[S, G1, E]
+        "骑行", mode="cycling", points=[S, G1, E]
     )
     recalced = archive_with_graph.recalc_routebook(book["id"])
     assert (30.0, 100.01) in _latlngs(recalced)
@@ -60,7 +57,7 @@ def test_recalc_with_via_point_wires_through(archive_with_graph: Archive):
 def test_recalc_replace_points_then_recalc(archive_with_graph: Archive):
     # 增删途经点后（整表替换）重算：新线按新点生成
     book = archive_with_graph.create_routebook(
-        "骑行", mode="cycling", preset="balanced", points=[S, E]
+        "骑行", mode="cycling", points=[S, E]
     )
     archive_with_graph.update_routebook(book["id"], {"points": [S, G1, E]})
     recalced = archive_with_graph.recalc_routebook(book["id"])
@@ -88,7 +85,7 @@ def test_recalc_requires_graph(archive: Archive):
 def test_routebook_recalc_api_happy_path(client_with_graph):
     book = client_with_graph.post(
         "/api/routebooks",
-        json={"name": "骑行", "mode": "cycling", "preset": "balanced",
+        json={"name": "骑行", "mode": "cycling",
               "points": [S, E]},
     ).json()
     resp = client_with_graph.post(f"/api/routebooks/{book['id']}/recalc")

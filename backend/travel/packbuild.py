@@ -12,21 +12,46 @@ from typing import Any
 
 from .routing import RouteEdge, RoutingGraph, haversine_km, save_pack
 
-# OSM highway 标签 → 路由类别（与 routing._BASE_WEIGHT 对齐；None = 不参与路由）
+# OSM highway 标签 → 路由类别（与 routing._BASE_WEIGHT 对齐）。
+# 取值清单以 OSM Carto 线型图例为准（https://wiki.openstreetmap.org/wiki/OpenStreetMap_Carto/Lines）
+# ——凡图例里出现的 highway 值都必须在此「有条目」：要么映射到某类别，要么进 _KNOWN_EXCLUDED
+# 显式排除。设计上禁止"漏掉即静默丢弃"：test_packbuild 有覆盖性测试守住这一点。
 _HIGHWAY_TO_CATEGORY: dict[str, str] = {
+    # 机动车干道（importance scale）
     "motorway": "motorway", "motorway_link": "motorway",
     "trunk": "trunk", "trunk_link": "trunk",
     "primary": "primary", "primary_link": "primary",
     "secondary": "secondary", "secondary_link": "secondary",
     "tertiary": "tertiary", "tertiary_link": "tertiary",
-    "residential": "residential", "unclassified": "residential",
-    "living_street": "residential",
-    "service": "service",
+    # 生活性/未知等级道路
+    "unclassified": "residential", "residential": "residential",
+    "living_street": "residential", "road": "residential",
+    "service": "service", "services": "service",
+    # 非机动车 / 慢行
     "cycleway": "cycleway",
     "path": "path",
-    "track": "track", "track_grade1": "track", "track_grade2": "track", "track_grade3": "track",
+    "track": "track", "track_grade1": "track", "track_grade2": "track",
+    "track_grade3": "track", "track_grade4": "track", "track_grade5": "track",
+    "bridleway": "path",
+    # 步行（步道/台阶/廊道/站台）
     "footway": "footway", "pedestrian": "footway",
+    "steps": "footway", "corridor": "footway", "platform": "footway",
 }
+
+# 图例里出现、但**不进入路网**的 highway 值（显式登记，避免与"漏配"混淆）：
+#   施工中 / 规划中 / 赛车道 / 公交专用导轨 / 逃生道 —— 均不可骑行/步行。
+_KNOWN_EXCLUDED: frozenset[str] = frozenset({
+    "construction", "proposed", "raceway", "bus_guideway", "busway", "escape",
+})
+
+# OSM Carto 线型图例中出现的全部 highway 取值（覆盖性测试的基准）。
+_CARTO_LINE_HIGHWAYS: frozenset[str] = frozenset({
+    "motorway", "motorway_link", "trunk", "trunk_link",
+    "primary", "primary_link", "secondary", "secondary_link",
+    "tertiary", "tertiary_link", "unclassified", "residential", "living_street",
+    "road", "service", "track", "path", "footway", "cycleway", "bridleway",
+    "pedestrian", "steps", "platform", "raceway", "bus_guideway", "construction",
+})
 
 _ONE_WAY_FORWARD = {"yes", "true", "1"}
 _ONE_WAY_REVERSE = {"-1", "reverse"}
@@ -51,8 +76,12 @@ def _line_distance_m(geometry: Any) -> float | None:
         return None
 
 
-def pbf_to_graph(pbf_path: Path) -> RoutingGraph:
-    """读 OSM PBF → RoutingGraph。pyrosm 未装时给出清晰指引。"""
+def pbf_to_graph(pbf_path: Path, bbox: tuple[float, float, float, float] | None = None) -> RoutingGraph:
+    """读 OSM PBF → RoutingGraph。pyrosm 未装时给出清晰指引。
+
+    ``bbox=(minlon, minlat, maxlon, maxlat)`` 可限制只取该框内路网（例如从省级
+    PBF 里只建成都 area，省得 osmium 先裁剪）。
+    """
     try:
         import pyrosm  # type: ignore[import-not-found]  # noqa: F401  (构建时依赖，惰性导入)
     except ImportError as exc:
@@ -62,9 +91,15 @@ def pbf_to_graph(pbf_path: Path) -> RoutingGraph:
             "或 pip install --target .pylibs -r backend/requirements-build.txt"
         ) from exc
 
-    osm = pyrosm.OSM(str(pbf_path))
-    nodes_df = osm.get_nodes()
-    net = osm.get_network()
+    osm = pyrosm.OSM(str(pbf_path), bounding_box=list(bbox) if bbox else None)
+    # pyrosm 0.13+ 删除了 get_nodes()，get_network 改为需 network_type 参数；
+    # get_network("walking", nodes=True) 返回 (node_gdf, edges)，把每条 way 切成
+    # 逐段边并附 OSM 原生 node id（u/v 列），node_gdf 带 id/lat/lon —— 这正是
+    # 建图所需的真实拓扑（旧无参 get_network 返回 way-level MultiLineString 无 u/v）。
+    # network_type="all" 取**全部** ways（含 highway=cycleway 独立骑行道——"walking" 会漏掉
+    # 它，导致绿道/骑行道整类缺失，是"规划不走绿道"的根因）；运行时再按 mode 过滤。
+    # 与 walking 一样是双向图（pyrosm 对 all 亦 force_bidirectional）。
+    nodes_df, net = osm.get_network("all", nodes=True)
 
     try:
         node_map: dict[int, tuple[float, float]] = {}
@@ -77,7 +112,7 @@ def pbf_to_graph(pbf_path: Path) -> RoutingGraph:
     for node_id, (lat, lng) in node_map.items():
         graph.add_node(node_id, lat, lng)
 
-    required = {"from_node", "to_node", "highway"}
+    required = {"u", "v", "highway"}
     missing = required - set(net.columns)
     if missing:
         raise ValueError(f"PBF 网络表缺少列: {sorted(missing)}")
@@ -89,8 +124,8 @@ def pbf_to_graph(pbf_path: Path) -> RoutingGraph:
         distance_m = _line_distance_m(row.get("geometry"))
         if distance_m is None:
             continue
-        a = int(row["from_node"])
-        b = int(row["to_node"])
+        a = int(row["u"])
+        b = int(row["v"])
         if a not in graph.nodes or b not in graph.nodes:
             continue
         oneway = row.get("oneway")
@@ -115,9 +150,23 @@ def main(argv: list[str] | None = None) -> None:
         default="routing/pack.json",
         help="输出区域路网包路径（默认 routing/pack.json，放数据根下）",
     )
+    ap.add_argument(
+        "--bbox",
+        default=None,
+        help="可选 只取该框内路网（minlon,minlat,maxlon,maxlat，逗号分隔）——"
+        "如从四川省级 PBF 只建成都，省得 osmium 裁剪",
+    )
     args = ap.parse_args(argv)
 
-    graph = pbf_to_graph(Path(args.pbf))
+    bbox = (
+        tuple(float(x) for x in args.bbox.split(","))
+        if args.bbox
+        else None
+    )
+    if bbox is not None and len(bbox) != 4:
+        raise SystemExit("--bbox 需 4 个数：minlon,minlat,maxlon,maxlat")
+
+    graph = pbf_to_graph(Path(args.pbf), bbox=bbox)
     out = save_pack(graph, Path(args.out))
     print(
         f"区域路网包写出: {out}  节点 {len(graph.nodes)}，边 "

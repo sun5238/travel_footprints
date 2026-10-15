@@ -26,10 +26,12 @@ def write_routebook_zip(book: dict[str, Any], dest: Path) -> Path:
         "kind": "routebook",
         "name": book["name"],
         "mode": book["mode"],
-        "preset": book["preset"],
         "mileage_km": book["mileage_km"],
         "mileage_manual": bool(book["mileage_manual"]),
+        "duration_min": book.get("duration_min"),
         "geometry_source": book["geometry"]["source"],
+        "loop": bool(book.get("loop")),
+        "loop_center": book.get("loop_center"),
         "points": [_pick(p, _POINT_FIELDS) for p in book["points"]],
         "stops": [_pick(s, _STOP_FIELDS) for s in book["stops"]],
     }
@@ -57,10 +59,12 @@ def read_routebook_zip(zip_path: Path) -> dict[str, Any]:
         data: dict[str, Any] = {
             "name": name,
             "mode": manifest.get("mode") or "driving",
-            "preset": manifest.get("preset") or "balanced",
             "mileage_km": manifest.get("mileage_km"),
             "mileage_manual": bool(manifest.get("mileage_manual", False)),
+            "duration_min": manifest.get("duration_min"),
             "geometry_source": manifest.get("geometry_source") or "engine",
+            "loop": bool(manifest.get("loop", False)),
+            "loop_center": manifest.get("loop_center"),
             "points": manifest.get("points") or [],
             "stops": manifest.get("stops") or [],
         }

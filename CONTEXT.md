@@ -79,5 +79,5 @@ _Avoid_: Database（单指 db 文件）
 _Avoid_: Highlight（泛化的高亮）
 
 **OfflineMap（离线地图）**:
-默认瓦片来源：本地 .mbtiles 矢量包，支持带版本号的区域包更新；在线图源是显式开启的例外。
+默认瓦片来源：本地 .pmtiles 矢量包（OSM 原始 PBF 本地切片自烘，非在线拉瓦片），**多区域并集**——低档省 z0–10 持久（`regions/<province>_low.pmtiles` + `regions/index.json`）、高档 0.5° 网格格 z11–16 会话临时（`tmp/tiles_hi/`），后端 `TileRouter` 按 bbox 路由 `/api/tiles/{z}/{x}/{y}`（未覆盖 204）；出框本地 PBF 覆盖则静默补切、无 PBF 才提示下载；包须随附离线 glyphs（含 Noto CJK 中文字体）与 sprite；在线图源是显式开启的例外。
 _Avoid_: Tiles（指底层瓦片文件）

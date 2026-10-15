@@ -28,9 +28,12 @@ E = {"name": "E", "lat": 30.0, "lng": 100.03, "pos_kind": "exact"}
         ("cycleway", "cycleway"),
         ("path", "path"), ("track", "track"),
         ("footway", "footway"), ("pedestrian", "footway"),
+        # 补全（按 Carto 图例）：台阶/廊道/站台归步行；未知等级路归 residential
+        ("steps", "footway"), ("corridor", "footway"), ("platform", "footway"),
+        ("road", "residential"), ("bridleway", "path"), ("track_grade4", "track"),
         # 不参与路由
-        ("steps", None), ("construction", None), ("proposed", None),
-        ("busway", None), ("razed", None), ("unknown_highway", None),
+        ("construction", None), ("proposed", None), ("raceway", None),
+        ("busway", None), ("bus_guideway", None), ("razed", None), ("unknown_highway", None),
     ],
 )
 def test_classify_highway(tag: str, want):
@@ -56,7 +59,7 @@ def test_archive_recalc_autoloads_pack_file(data_root: Path, greenway_graph):
     archive = Archive(data_root)
     try:
         book = archive.create_routebook(
-            "骑行", mode="cycling", preset="balanced", points=[S, E]
+            "骑行", mode="cycling", points=[S, E]
         )
         recalced = archive.recalc_routebook(book["id"])
         assert recalced["mileage_km"] == 2.5
@@ -86,3 +89,35 @@ def test_import_packbuild_cli_help(capfd):
     assert exc.value.code == 0
     out, _err = capfd.readouterr()
     assert "--pbf" in out and "--out" in out
+
+# ---------- highway 取值覆盖性（以 OSM Carto 线型图例为基准）----------
+
+def test_highway_mapping_covers_carto_line_legend():
+    """图例里的每个 highway 取值都必须被**显式处理**（映射或明确排除），不得静默漏配。"""
+    from travel.packbuild import (
+        _CARTO_LINE_HIGHWAYS,
+        _HIGHWAY_TO_CATEGORY,
+        _KNOWN_EXCLUDED,
+        classify_highway,
+    )
+
+    handled = set(_HIGHWAY_TO_CATEGORY) | set(_KNOWN_EXCLUDED)
+    missing = _CARTO_LINE_HIGHWAYS - handled
+    assert not missing, f"Carto 图例里有未处理的 highway 取值: {sorted(missing)}"
+
+
+def test_highway_mapping_targets_are_valid_categories():
+    """映射到的类别必须在 routing 的权重表里存在；排除项必须返回 None。"""
+    from travel.packbuild import _HIGHWAY_TO_CATEGORY, _KNOWN_EXCLUDED, classify_highway
+    from travel.routing import _BASE_WEIGHT
+
+    cats = set(_BASE_WEIGHT["driving"]) | set(_BASE_WEIGHT["cycling"]) | set(_BASE_WEIGHT["walking"])
+    bad = {c for c in _HIGHWAY_TO_CATEGORY.values() if c not in cats}
+    assert not bad, f"映射到的类别在 routing 权重表里不存在: {sorted(bad)}"
+    for tag in _KNOWN_EXCLUDED:
+        assert classify_highway(tag) is None
+    # 关键类别断言：骑行道/步道/未知等级路都要被识别
+    assert classify_highway("cycleway") == "cycleway"
+    assert classify_highway("road") == "residential"
+    assert classify_highway("steps") == "footway"
+    assert classify_highway("construction") is None

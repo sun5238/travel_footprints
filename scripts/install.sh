@@ -21,7 +21,7 @@ echo "    Python $PY_VERSION"
 MAJOR="$(printf '%s' "$PY_VERSION" | cut -d. -f1)"
 MINOR="$(printf '%s' "$PY_VERSION" | cut -d. -f2)"
 if [ "$MAJOR" -lt 3 ] || { [ "$MAJOR" -eq 3 ] && [ "$MINOR" -lt 10 ]; }; then
-  echo "    需要 Python 3.10+，当前是 $PY_VERSION。"
+  echo "    需要 Python 3.10+，当前是 ${PY_VERSION}。"
   echo "    macOS: brew install python@3.12"
   echo "    Ubuntu 20.04: sudo add-apt-repository ppa:deadsnakes/ppa && sudo apt install python3.12"
   echo "    装好后用 PYTHON=python3.12 ./scripts/install.sh 重新运行。"
@@ -29,7 +29,42 @@ if [ "$MAJOR" -lt 3 ] || { [ "$MAJOR" -eq 3 ] && [ "$MINOR" -lt 10 ]; }; then
 fi
 
 echo "==> 安装后端依赖到 .pylibs/"
-"$PY" -m pip install --disable-pip-version-check --target .pylibs -r backend/requirements.txt
+# .pylibs 已存在且满足 requirements 时跳过，避免 pip --target 每次重写所有文件
+# 想强制重装: FORCE=1 ./scripts/install.sh
+if [ -z "${FORCE:-}" ] && [ -d .pylibs ] && "$PY" - <<'PYEOF' .pylibs backend/requirements.txt
+import importlib.util, sys, pathlib, re, tomllib
+site = pathlib.Path(sys.argv[1])
+reqs = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
+
+DIST_TO_IMPORT = {
+    "pillow": "PIL",
+    "python-multipart": "multipart",
+    "pyyaml": "yaml",
+}
+
+def parse_reqs(text):
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        m = re.match(r"^([A-Za-z0-9_.-]+)", line)
+        if not m:
+            continue
+        dist = m.group(1).lower()
+        yield DIST_TO_IMPORT.get(dist, dist.replace("-", "_"))
+
+top = list(parse_reqs(reqs))
+sys.path.insert(0, str(site))
+missing = [n for n in top if importlib.util.find_spec(n) is None]
+if missing:
+    print("missing:", ", ".join(missing), file=sys.stderr)
+    sys.exit(1)
+PYEOF
+then
+  echo "    .pylibs 已满足 requirements.txt，跳过（FORCE=1 可强制重装）"
+else
+  "$PY" -m pip install --disable-pip-version-check --upgrade --upgrade-strategy only-if-needed --target .pylibs -r backend/requirements.txt
+fi
 
 if command -v ffmpeg >/dev/null 2>&1; then
   echo "==> ffmpeg 已安装（视频封面帧可用）"
@@ -48,6 +83,7 @@ cp -f node_modules/maplibre-gl/dist/maplibre-gl.mjs vendor/maplibre/
 cp -f node_modules/maplibre-gl/dist/maplibre-gl-shared.mjs vendor/maplibre/
 cp -f node_modules/maplibre-gl/dist/maplibre-gl-worker.mjs vendor/maplibre/
 cp -f node_modules/maplibre-gl/dist/maplibre-gl.css vendor/maplibre/
+cp -f node_modules/pmtiles/dist/pmtiles.js vendor/
 cd ..
 
 echo

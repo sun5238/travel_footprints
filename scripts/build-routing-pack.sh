@@ -11,11 +11,15 @@ cd "$(dirname "$0")/.."
 PY="${PYTHON:-python3}"
 PBF=""
 OUT=""
+BBOX=""
+REGION="chengdu"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --pbf) PBF="${2:-}"; shift 2 ;;
     --out) OUT="${2:-}"; shift 2 ;;
+    --bbox) BBOX="${2:-}"; shift 2 ;;
+    --region) REGION="${2:-}"; shift 2 ;;
     *) echo "未知参数: $1"; exit 2 ;;
   esac
 done
@@ -29,7 +33,7 @@ if [[ ! -f "$PBF" ]]; then
   echo "PBF 文件不存在: $PBF"
   exit 1
 fi
-OUT="${OUT:-routing/pack.json}"
+OUT="${OUT:-travel_data/regions/${REGION}/pack.json}"
 
 if [ ! -d backend/.pylibs ]; then
   echo "缺少 backend/.pylibs，先运行 ./scripts/install.sh。"
@@ -40,6 +44,8 @@ echo "==> 安装构建时依赖（pyrosm）"
 "$PY" -m pip install --disable-pip-version-check --target backend/.pylibs -r backend/requirements-build.txt
 
 echo "==> 构建区域路网包"
-( cd backend && PYTHONPATH=.:.pylibs "$PY" -m travel.packbuild --pbf "$PBF" --out "$OUT" )
+ARGS=(--pbf "$PBF" --out "$OUT")
+if [ -n "$BBOX" ]; then ARGS+=(--bbox "$BBOX"); fi
+( cd backend && PYTHONPATH=.:.pylibs "$PY" -m travel.packbuild "${ARGS[@]}" )
 
 echo "完成。把包放到数据根 routing/pack.json 后，路书重算即用该路网。"

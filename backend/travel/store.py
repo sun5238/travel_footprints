@@ -15,7 +15,21 @@ from . import city_coords as city_coords_table
 from . import media as media_lib
 from .gpx import routebook_to_gpx
 from .nav import nav_links
-from .routing import RoutingGraph, load_pack, plan_route
+from .routing import (
+    AStarBudgetExceeded,
+    RoutingGraph,
+    _ALT_PROFILES,
+    _a_star,
+    _edges_between,
+    _nearest_node,
+    _path_edges,
+    haversine_km,
+    load_pack,
+    plan_enclosing_loop,
+    plan_loop_candidates,
+    plan_route,
+    route_time_min,
+)
 from .routebook_pack import read_routebook_zip, write_routebook_zip
 from .config import DEFAULT_TIMEZONE, ensure_layout, resolve_data_root
 from .db import connect
@@ -138,12 +152,15 @@ class Archive:
         self,
         data_root: str | Path | None = None,
         routing_graph: RoutingGraph | None = None,
+        region_id: str = "chengdu",
     ) -> None:
         self.root = resolve_data_root(data_root)
         ensure_layout(self.root)
         self._engine, self._factory = connect(self.root)
         # M4 路书：轻量路由图（真实图来自区域路网包构建工具，ADR-0008）
         self._routing_graph = routing_graph
+        # 当前规划区域（产物目录 regions/<region_id>/；多区域并存时切换此 id）。
+        self.region_id = region_id
 
     def close(self) -> None:
         self._engine.dispose()
@@ -157,8 +174,13 @@ class Archive:
         self._engine, self._factory = connect(self.root)
 
     def _load_routing_pack(self) -> RoutingGraph | None:
-        """数据根 routing/pack.json 存在则载入路由图（惰性，仅首次 recalc 触发）。"""
-        pack_path = self.root / "routing" / "pack.json"
+        """载入当前规划区域的路网包（惰性，仅首次 recalc 触发）。
+
+        优先 regions/<region_id>/pack.json（推荐布局）；旧单区域 routing/pack.json 兜底。
+        """
+        pack_path = self.root / "regions" / self.region_id / "pack.json"
+        if not pack_path.exists():
+            pack_path = self.root / "routing" / "pack.json"
         if not pack_path.exists():
             return None
         try:
@@ -669,16 +691,17 @@ class Archive:
         self,
         name: str,
         mode: str = "driving",
-        preset: str = "balanced",
         points: list[dict[str, Any]] | None = None,
         stops: list[dict[str, Any]] | None = None,
+        loop: bool = False,
+        loop_center: str | None = None,
     ) -> dict[str, Any]:
         if mode not in _MODES:
             raise ValueError(f"未知模式: {mode}")
         norm_points = _norm_route_points(points)
         norm_stops = _norm_route_stops(stops)
         with self._session() as s:
-            book = RouteBook(name=name, mode=mode, preset=preset)
+            book = RouteBook(name=name, mode=mode, loop=loop, loop_center=loop_center)
             s.add(book)
             s.flush()
             for p in norm_points:
@@ -691,12 +714,20 @@ class Archive:
             stops = _fetch_route_stops(s, book.id)
             return _routebook_dict(book, points, stops)
 
-    def recalc_routebook(self, routebook_id: int) -> dict[str, Any]:
-        """按当前途经点/模式/档位重算引擎线（S3）。
+    def recalc_routebook(
+        self, routebook_id: int, mode: str | None = None
+    ) -> dict[str, Any]:
+        """按当前途经点/模式重算线（S3，段级混合）。
 
+        - mode 可选覆盖本次算路模式（不传则用 book 当前值）；传入且算路成功时**同步落库**。
+          选路性格用默认首选（_ALT_PROFILES[0]），备选由 /planner/alternatives 生成。
         - 无路网图 → 报错（需安装区域路网包）。
-        - 段不可达 / 有坐标点不足 2 个 → 报错，不落库。
-        - 引擎线落 geometry_source=engine；若为用户覆盖线则不重算（S4 语义）。
+        - **段级语义**：逐相邻途经点对——
+          · 该对存在用户手绘段（manual_segments）→ 用手绘线，引擎不过问。
+          · 否则引擎算路；**该段引擎不可达 → 保留两点直线**（用户自证可达，
+            通常因地图未更新/数据缺口）。
+          · 各段拼接为整条 LineString，手绘段距离按线自身求长，引擎段用路网真值。
+        - 有坐标点不足 2 个 → 报错，不落库。
         - 手动里程（mileage_manual）不被重算吞掉。
         """
         with self._session() as s:
@@ -705,31 +736,38 @@ class Archive:
                 raise ValueError(f"路书不存在: {routebook_id}")
             points = _fetch_route_points(s, routebook_id)
             stops = _fetch_route_stops(s, routebook_id)
+            # legacy 整条手绘覆盖（geometry_source=override）→ 仍拒重算，防 clobber；
+            # 段级混合走 geometry_source=engine（手绘段单独存 manual_segments）。
             if book.geometry_source == "override":
-                raise ValueError("当前为手绘覆盖线，重算不会覆盖；如需引擎线请先清除覆盖")
+                raise ValueError("当前为整条手绘覆盖线，重算不会覆盖；如需引擎线请先清除覆盖")
         if self._routing_graph is None:
             self._routing_graph = self._load_routing_pack()
             if self._routing_graph is None:
-                raise ValueError("未配置路网图（请先建区域路网包并放入数据根 routing/pack.json，见 scripts/build-routing-pack.sh）")
+                raise ValueError("未配置路网图（请先建区域路网包并放入数据根 regions/<区域>/pack.json，见 scripts/build-routing-pack.sh）")
+        eff_mode = mode or book.mode
+        eff_profile = _ALT_PROFILES[0]
         pois = [
             (st["lat"], st["lng"]) for st in stops if st["lat"] is not None and st["lng"] is not None
         ]
-        planned = plan_route(
-            self._routing_graph,
-            points,
-            mode=book.mode,
-            preset=book.preset,
-            pois=pois or None,
+        located = [p for p in points if p.get("lat") is not None and p.get("lng") is not None]
+        # 仅保留仍落在此序列上的手绘段（途经点删改后 min/max 对可能不再相邻 → 丢弃）
+        manual = _parse_manual_segments(book.manual_segments)
+        coords, total_m, _ = _compute_segments(
+            self._routing_graph, located, manual, eff_mode, eff_profile, pois or None
         )
-        if planned is None:
-            raise ValueError("无法生成路线：坐标不足或段不可达，请补充/调整途经点")
+        line: dict[str, Any] = {"type": "LineString", "coordinates": coords}
         with self._session() as s:
             book = s.get(RouteBook, routebook_id)
             assert book is not None  # 上面已验存在
             book.geometry_source = "engine"
-            book.geometry_json = json.dumps(planned["line"], ensure_ascii=False)
+            book.geometry_json = json.dumps(line, ensure_ascii=False)
             if not book.mileage_manual:
-                book.mileage_km = planned["distance_km"]
+                book.mileage_km = round(total_m / 1000.0, 1)
+            # 预估骑行时间随线刷新（物理时间，与里程同源）
+            book.duration_min = route_time_min(self._routing_graph, coords, eff_mode)
+            # 重算落库时同步记忆覆盖的 mode（避免参数漂移）
+            if mode is not None:
+                book.mode = eff_mode
             book.updated_epoch = _now_epoch()
             s.commit()
             points = _fetch_route_points(s, routebook_id)
@@ -754,8 +792,9 @@ class Archive:
 
     def update_routebook(self, routebook_id: int, fields: dict[str, Any]) -> dict[str, Any]:
         allowed = {
-            "name", "mode", "preset", "mileage_km", "mileage_manual",
-            "geometry_source", "geometry_json",
+            "name", "mode", "mileage_km", "mileage_manual", "duration_min",
+            "geometry_source", "geometry_json", "manual_segments",
+            "loop", "loop_center",
         }
         with self._session() as s:
             book = s.get(RouteBook, routebook_id)
@@ -784,6 +823,180 @@ class Archive:
             stops = _fetch_route_stops(s, routebook_id)
             return _routebook_dict(book, points, stops)
 
+    def alternate_routes(
+        self,
+        routebook_id: int,
+        mode: str | None = None,
+        count: int = 3,
+    ) -> list[dict[str, Any]]:
+        """生成 N 条备选路线（按性格 profile 各算一条，允许共用路段）。
+
+        - 每条性格（省时/顺直/绿道连续，见 routing._ALT_PROFILES）各算一条，只在性格
+          不同处自然分叉；不做"已用边惩罚"。
+        - **不落库**：仅返回 [{line, distance_km, time_min}] 供前端预览；用户点选后由
+          前端显式落库（采用≠锁定，重算会回到首选性格）。
+        - 与 recalc 同 guard：override 书 / 无路网图 → ValueError。
+        - 手绘段（manual_segments）各候选恒定。
+        """
+        with self._session() as s:
+            book = s.get(RouteBook, routebook_id)
+            if book is None:
+                raise ValueError(f"路书不存在: {routebook_id}")
+            points = _fetch_route_points(s, routebook_id)
+            stops = _fetch_route_stops(s, routebook_id)
+            if book.geometry_source == "override":
+                raise ValueError("当前为整条手绘覆盖线，不能生成备选；如需引擎线请先清除覆盖")
+            eff_mode = mode or book.mode
+            eff_profile = _ALT_PROFILES[0]
+        if self._routing_graph is None:
+            self._routing_graph = self._load_routing_pack()
+            if self._routing_graph is None:
+                raise ValueError("未配置路网图（请先建区域路网包并放入数据根 regions/<区域>/pack.json，见 scripts/build-routing-pack.sh）")
+        pois = [
+            (st["lat"], st["lng"]) for st in stops if st["lat"] is not None and st["lng"] is not None
+        ]
+        located = [p for p in points if p.get("lat") is not None and p.get("lng") is not None]
+        manual = _parse_manual_segments(book.manual_segments)
+        return _compute_candidates(
+            self._routing_graph, located, manual, eff_mode, eff_profile, pois or None, count
+        )
+
+    def _ensure_graph(self) -> RoutingGraph:
+        """加载并缓存路网图；无图抛清晰错误（规划/备选共用）。"""
+        if self._routing_graph is None:
+            self._routing_graph = self._load_routing_pack()
+            if self._routing_graph is None:
+                raise ValueError("未配置路网图（请先建区域路网包并放入数据根 regions/<区域>/pack.json，见 scripts/build-routing-pack.sh）")
+        return self._routing_graph
+
+    def plan_draft(
+        self,
+        points: list[dict[str, Any]],
+        stops: list[dict[str, Any]] | None,
+        manual_raw: str | None,
+        mode: str = "driving",
+    ) -> dict[str, Any]:
+        """无状态规划：按传入途经点/停靠/手绘段算一条引擎线（草稿与已存在共用，不落库）。
+
+        Returns: {"line": LineString([lng,lat]), "distance_km", "time_min"}
+        """
+        graph = self._ensure_graph()
+        norm_points = _norm_route_points(points)
+        norm_stops = _norm_route_stops(stops)
+        pois = [
+            (st["lat"], st["lng"]) for st in norm_stops if st["lat"] is not None and st["lng"] is not None
+        ]
+        located = [p for p in norm_points if p.get("lat") is not None and p.get("lng") is not None]
+        manual = _parse_manual_segments(manual_raw)
+        coords, total_m, _ = _compute_segments(
+            graph, located, manual, mode, _ALT_PROFILES[0], pois or None
+        )
+        return {
+            "line": {"type": "LineString", "coordinates": coords},
+            "distance_km": round(total_m / 1000.0, 1),
+            "time_min": route_time_min(graph, coords, mode),
+        }
+
+    def plan_draft_alternatives(
+        self,
+        points: list[dict[str, Any]],
+        stops: list[dict[str, Any]] | None,
+        manual_raw: str | None,
+        mode: str = "driving",
+        count: int = 3,
+    ) -> list[dict[str, Any]]:
+        """无状态备选（草稿与已存在共用，不落库）。返回 [{line, distance_km, time_min}]。"""
+        graph = self._ensure_graph()
+        norm_points = _norm_route_points(points)
+        norm_stops = _norm_route_stops(stops)
+        pois = [
+            (st["lat"], st["lng"]) for st in norm_stops if st["lat"] is not None and st["lng"] is not None
+        ]
+        located = [p for p in norm_points if p.get("lat") is not None and p.get("lng") is not None]
+        manual = _parse_manual_segments(manual_raw)
+        return _compute_candidates(graph, located, manual, mode, _ALT_PROFILES[0], pois or None, count)
+
+    def profile_from_line(self, line: dict[str, Any] | None) -> dict[str, Any]:
+        """按一条 GeoJSON LineString 算海拔剖面 + 爬坡单元（草稿与已存在共用，不落库）。"""
+        coords = ((line or {}).get("coordinates")) or []
+        return _elevation_profile_from_coords(coords, self.root / "tmp" / "terrain_zxy")
+
+    def loop_draft(
+        self,
+        anchor: dict[str, Any],
+        waypoints: list[dict[str, Any]] | None,
+        stops: list[dict[str, Any]] | None,
+        manual_raw: str | None,
+        mode: str = "driving",
+        center: dict[str, Any] | None = None,
+        min_perimeter_km: float = 10.0,
+        max_perimeter_km: float = 160.0,
+        max_candidates: int = 4,
+    ) -> list[dict[str, Any]]:
+        """环线规划（草稿与已存在共用，不落库）：锚点(+可选环绕中心/途经点) → 闭合环候选列表。
+
+        - **环绕中心**（给 `center` 且带坐标）：找**包围该中心点的最小路网环**（绕景区/环湖），
+          起点取环上离锚点最近的节点；忽略途经点（`plan_enclosing_loop`）。
+        - **有途经点**：按「锚点 → 途经点… → 锚点」闭合链走路网（`_compute_segments`），
+          单条候选（早期闭环冋归）。
+        - **无途经点**：多源 BFS 从锚点邻居收割 小/中/大 环候选（≥min ≤max，≤max_candidates）。
+
+        Returns: [{line, distance_km, time_min}]（闭合 LineString）；无环 → []。
+        """
+        # 锚点 + 途经点统一 norm（seq 连续），锚点必在首
+        chain_points = _norm_route_points([anchor] + (waypoints or []))
+        if chain_points[0].get("lat") is None or chain_points[0].get("lng") is None:
+            raise ValueError("环线锚点需要有坐标")
+        graph = self._ensure_graph()
+        # 环绕中心模式：找包围 center 的最小环，起点切到环上离锚点最近处
+        if center is not None and center.get("lat") is not None and center.get("lng") is not None:
+            enclosing = plan_enclosing_loop(
+                graph,
+                center["lat"],
+                center["lng"],
+                mode=mode,
+                anchor_lat=chain_points[0]["lat"],
+                anchor_lng=chain_points[0]["lng"],
+                # 环绕取"最小包围环"：不套用 10km 现成环下限（小景区/公园环 <10km 也要能出），
+                # 只用 0.5km 过滤退化碎环。
+                min_perimeter_km=0.5,
+                max_perimeter_km=max_perimeter_km,
+                max_candidates=max_candidates,
+            )
+            if enclosing:
+                return enclosing
+            # 落空（该模式路网里没有包围中心点的闭环，如湖心处路网成树/环湖路缺口）：
+            # 不空手而归，退回下面的"过锚点现成环"逻辑，能出就出。
+        located = [p for p in chain_points if p.get("lat") is not None and p.get("lng") is not None]
+        if len(located) >= 2:
+            # 途经点模式：闭合链兜底（最后一段由"末途经→锚点"沿路网闭合）
+            norm_stops = _norm_route_stops(stops)
+            pois = [
+                (st["lat"], st["lng"]) for st in norm_stops if st["lat"] is not None and st["lng"] is not None
+            ]
+            manual = _parse_manual_segments(manual_raw)
+            chain = located + [located[0]]
+            coords, total_m, _ = _compute_segments(
+                graph, chain, manual, mode, _ALT_PROFILES[0], pois or None
+            )
+            return [
+                {
+                    "line": {"type": "LineString", "coordinates": coords},
+                    "distance_km": round(total_m / 1000.0, 1),
+                    "time_min": route_time_min(graph, coords, mode),
+                }
+            ]
+        # 无途经点 → 多源 BFS 环收割（现成环检测）
+        return plan_loop_candidates(
+            graph,
+            chain_points[0]["lat"],
+            chain_points[0]["lng"],
+            mode=mode,
+            min_perimeter_km=min_perimeter_km,
+            max_perimeter_km=max_perimeter_km,
+            max_candidates=max_candidates,
+        )
+
     def export_routebook_gpx(self, routebook_id: int) -> str:
         """路书 → GPX 1.1 `<rte>` 文本（S5/S6，供浏览器下载）。"""
         book = self.get_routebook(routebook_id)
@@ -809,12 +1022,14 @@ class Archive:
     def import_routebook(self, zip_path: Path) -> dict[str, Any]:
         """导入路书包 → 新建一本（同名不覆盖），还原几何/里程精确态。"""
         data = read_routebook_zip(zip_path)
+        lc = data.get("loop_center")  # manifest 里是已解析对象 → 落库需转回 raw JSON 串
         book = self.create_routebook(
             data["name"],
             mode=data["mode"],
-            preset=data["preset"],
             points=data["points"],
             stops=data["stops"],
+            loop=data.get("loop", False),
+            loop_center=json.dumps(lc, ensure_ascii=False) if lc else None,
         )
         fields: dict[str, Any] = {}
         if data.get("geometry_json"):
@@ -823,6 +1038,8 @@ class Archive:
         if data.get("mileage_km") is not None:
             fields["mileage_km"] = data["mileage_km"]
             fields["mileage_manual"] = data["mileage_manual"]
+        if data.get("duration_min") is not None:
+            fields["duration_min"] = data["duration_min"]
         if fields:
             return self.update_routebook(book["id"], fields)
         return book
@@ -860,6 +1077,436 @@ def _trip_dict(t: Trip) -> dict[str, Any]:
     }
 
 
+def _seg_key(a: dict[str, Any], b: dict[str, Any]) -> str:
+    """相邻途经点对的稳定 key：按点序（seq）排序组合（对序无关）。
+
+    用 seq（全点数组下标）而非 DB id：id 在草稿→保存、保存→保存时不稳定（后端每次
+    重建），seq 由 _norm_route_points 按数组序稳定赋值，前后端经 payload 保序一致。
+    """
+    a_seq, b_seq = a["seq"], b["seq"]
+    lo, hi = (a_seq, b_seq) if a_seq <= b_seq else (b_seq, a_seq)
+    return f"{lo}:{hi}"
+
+
+
+
+def _coords_total_km(coords: list[list[float]]) -> float:
+    """折线（[[lng,lat],...]）总长(km)。"""
+    total = 0.0
+    for i in range(1, len(coords)):
+        a, b = coords[i - 1], coords[i]
+        total += haversine_km(a[1], a[0], b[1], b[0])
+    return total
+
+
+def _online_profile(coords: list[list[float]]) -> list[dict[str, Any]]:
+    """在线匿名高程（OpenTopo SRTM90m）剖面：0.4km 重采样、≤96 点。
+
+    96 点是 OpenTopoData 公开集 100 locations/请求的上限；无网/失败 → ele 全 None（键仍在）。
+    """
+    pts: list[tuple[float, float]] = [(c[1], c[0]) for c in coords]  # (lat,lng)
+    cum = [0.0]
+    for i in range(1, len(pts)):
+        cum.append(cum[-1] + haversine_km(pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1]))
+    SAMPLING_KM = 0.4
+    idxs = [0]
+    target = SAMPLING_KM
+    for i in range(1, len(pts) - 1):
+        if cum[i] >= target and i > idxs[-1]:
+            idxs.append(i)
+            target += SAMPLING_KM
+    if idxs[-1] != len(pts) - 1:
+        idxs.append(len(pts) - 1)
+    if len(idxs) > 96:
+        step = len(idxs) // 96
+        idxs = idxs[::step]
+        if idxs[-1] != len(pts) - 1:
+            idxs.append(len(pts) - 1)
+    sample = [pts[i] for i in idxs]
+    eles: list[float | None] | None = None
+    try:
+        import asyncio
+
+        from .geocode import fetch_elevations
+
+        eles = asyncio.run(fetch_elevations(sample))
+    except Exception:
+        eles = None
+    return [
+        {"d_km": round(cum[i], 1), "ele": (eles[k] if eles is not None else None)}
+        for k, i in enumerate(idxs)
+    ]
+
+
+def _median_step_km(d: list[float]) -> float:
+    """剖面相邻点间距的中位数(km)——用于把「窗口米数」换算成点数。"""
+    diffs = sorted(d[i] - d[i - 1] for i in range(1, len(d)) if d[i] > d[i - 1])
+    return diffs[len(diffs) // 2] if diffs else 0.0
+
+
+def _odd(n: int) -> int:
+    n = max(1, int(n))
+    return n if n % 2 == 1 else n + 1
+
+
+def _elevation_profile_from_coords(coords: list[list[float]], tiles_dir: Any = None) -> dict[str, Any]:
+    """按一条 LineString 坐标（[lng,lat]）算海拔剖面 + 爬坡单元（草稿与已存通用）。
+
+    - 采样优先**本地 DEM**（~100m 重采样 + ~500m 箱型平滑）；无本地 DEM 回落在线 SRTM90m
+      （0.4km / ≤96 点）。采样失败 → ele 全 None。
+    - climbs：连续上升段（谷→峰）检测出的爬坡单元（无有效高程/有缺口 → 空）。
+    Returns: {"profile":[{d_km,ele}], "climbs":[...], "total_km", "ascent_m|None",
+              "avg_slope_pct|None", "max_slope_pct|None", "difficulty"}
+    """
+    if len(coords) < 2:
+        raise ValueError("有坐标点不足 2 个，无法生成剖面")
+    from .slope import box_smooth, detect_climbs, route_profile
+
+    profile: list[dict[str, Any]] | None = None
+    if tiles_dir is not None and Path(tiles_dir).exists():
+        dem = route_profile(coords, Path(tiles_dir), step_m=100.0)
+        if any(p["ele"] is not None for p in dem):
+            profile = dem
+    if profile is None:
+        profile = _online_profile(coords)
+
+    total_km = _coords_total_km(coords)
+    d = [p["d_km"] for p in profile]
+    ele = [p["ele"] for p in profile]
+    # ~500m 箱型平滑（窗口点数 = 500m / 间距）→ 压 DEM 噪声、定爬坡边界
+    step_km = _median_step_km(d) or 0.1
+    ele_s = box_smooth(ele, _odd(round(0.5 / step_km)))
+    profile = [
+        {"d_km": d[i], "ele": (round(ele_s[i], 1) if ele_s[i] is not None else None)}
+        for i in range(len(d))
+    ]
+
+    ascent = 0.0
+    max_slope = 0.0
+    last: float | None = None
+    for i in range(len(d)):
+        e = ele_s[i]
+        if e is None:
+            last = None
+            continue
+        if last is not None:
+            dd = d[i] - d[i - 1]
+            if dd > 0:
+                diff = e - last
+                ascent += max(0.0, diff)
+                max_slope = max(max_slope, abs(diff) / (dd * 10.0))  # %(每100m 1%)
+        last = e
+    has = any(e is not None for e in ele_s)
+    climbs: list[dict[str, Any]] = []
+    if has and all(e is not None for e in ele_s):
+        # 单元内"最大坡度"用更细的 ~300m 平滑复核（避免整段 500m 平滑抹平短陡坡）
+        ele_fine = box_smooth(ele, _odd(round(0.3 / step_km)))
+        climbs = detect_climbs(d, ele_s, ele_fine)
+
+    total_km = round(total_km, 1)
+    ascent_res = round(ascent, 0) if has else None
+    slope_res = round(ascent / (total_km * 10.0), 1) if has and total_km > 0 else None
+    max_res = round(max_slope, 1) if has else None
+    score = total_km * 0.4 + ((ascent_res or 0.0) * 0.01)
+    level = "轻松" if score < 5 else ("中等" if score < 10 else ("较难" if score < 16 else "困难"))
+    return {
+        "profile": profile,
+        "climbs": climbs,
+        "total_km": total_km,
+        "ascent_m": ascent_res,
+        "avg_slope_pct": slope_res,
+        "max_slope_pct": max_res,
+        "difficulty": level,
+    }
+
+
+def elevation_profile(archive: "Archive", routebook_id: int) -> dict[str, Any]:
+    """整条路线海拔剖面 + 爬坡单元（海拔曲线源）。按路书已存几何取坐标；优先本地 DEM。"""
+    book = archive.get_routebook(routebook_id)
+    if book is None:
+        raise ValueError(f"路书不存在: {routebook_id}")
+    geo = (book.get("geometry") or {}).get("geojson")
+    coords = (geo or {}).get("coordinates") or []
+    return _elevation_profile_from_coords(coords, archive.root / "tmp" / "terrain_zxy")
+
+
+def segments_metrics(archive: "Archive", routebook_id: int) -> dict[str, Any]:  # noqa: C901 - 呈现层聚合
+    """把路线按相邻途经点切成"赛段"，每段给距离/类别/坡度/难度（环法式信息）。
+
+    - distance_m：引擎路网真值；手绘段/直线段用段自身长度。
+    - ascent_m：仅当途经点带 ele 才可算（当前 pack/point 未内置海拔 → None，
+      前端显示"—"，等后端注入 DEM/途经点 ele 后自动启用）。
+    - avg_slope_pct：ascent/距离。
+    - difficulty：基于 距离 + 骑行路面友好度 的经验打分（0~5：轻松~困难）。
+
+    Returns: {"segments":[...],"totals":{distance_km, ascent_m|None, difficulty_max}}
+    """
+    book = archive.get_routebook(routebook_id)
+    if book is None:
+        raise ValueError(f"路书不存在: {routebook_id}")
+    points = [p for p in book["points"] if p.get("lat") is not None and p.get("lng") is not None]
+    if len(points) < 2:
+        raise ValueError("有坐标点不足 2 个，无法计算赛段")
+    manual = book.get("manual_segments") or {}
+    mode = book["mode"]; profile = _ALT_PROFILES[0]
+    if archive._routing_graph is None:
+        archive._routing_graph = archive._load_routing_pack()
+    graph = archive._routing_graph
+
+    segments: list[dict[str, Any]] = []
+    total_km = 0.0
+    total_ascent: float | None = None
+    diff_score = 0.0
+    for i in range(len(points) - 1):
+        a, b = points[i], points[i + 1]
+        key = _seg_key(a, b)
+        seg_m: float
+        if graph is not None and key not in manual:
+            try:
+                _, seg_m = _route_pair(graph, a["lat"], a["lng"], b["lat"], b["lng"], mode, profile, None)
+            except Exception:
+                seg_m = haversine_km(a["lat"], a["lng"], b["lat"], b["lng"]) * 1000.0
+        elif key in manual:
+            c = manual[key]["line"]["coordinates"]
+            if len(c) >= 2:
+                seg_m = _line_km(c) * 1000.0
+            else:
+                seg_m = haversine_km(a["lat"], a["lng"], b["lat"], b["lng"]) * 1000.0
+        else:
+            seg_m = haversine_km(a["lat"], a["lng"], b["lat"], b["lng"]) * 1000.0
+        km = seg_m / 1000.0
+        total_km += km
+        # 爬升（仅当有 ele）
+        ascent_seg: float | None = None
+        if a.get("ele") is not None and b.get("ele") is not None:
+            ascent_seg = max(0.0, b["ele"] - a["ele"])
+            total_ascent = (total_ascent or 0.0) + ascent_seg
+        slope = None
+        if ascent_seg is not None and km > 0:
+            slope = round(ascent_seg / km, 1)
+        seg_score = km * 0.4 + (ascent_seg or 0.0) * 0.01
+        diff_score = max(diff_score, seg_score)
+        segments.append({
+            "from": a.get("name") or f"#{a['id']}",
+            "to": b.get("name") or f"#{b['id']}",
+            "segkey": key,
+            "distance_km": round(km, 1),
+            "ascent_m": round(ascent_seg, 0) if ascent_seg is not None else None,
+            "avg_slope_pct": slope,
+            "difficulty": min(5, int(round(seg_score))),
+            "hand": key in manual,
+        })
+    # 难度分级文本
+    level = "轻松" if diff_score < 5 else ("中等" if diff_score < 10 else ("较难" if diff_score < 16 else "困难"))
+    return {
+        "segments": segments,
+        "totals": {
+            "distance_km": round(total_km, 1),
+            "ascent_m": round(total_ascent, 0) if total_ascent is not None else None,
+            "difficulty": level,
+        },
+    }
+
+
+def _route_pair(
+    graph: RoutingGraph,
+    lat1: float, lng1: float, lat2: float, lng2: float,
+    mode: str, profile: str, pois: list[tuple[float, float]] | None,
+    avoid_edges: set[tuple[int, int]] | None = None,
+    want_edges: bool = False,
+) -> tuple[list[list[float]], float] | tuple[list[list[float]], float, set[tuple[int, int]]]:
+    """两点间走路网真路径（可达）；不可达/两端 snap 同节点 → 直线（自证可达）。
+
+    - ``avoid_edges``：上一轮已用有向边集，命中则加权（备选路线用），默认 None。
+    - ``want_edges=False``（默认）Return: ([lng,lat], distance_m)，ABI 不变。
+    - ``want_edges=True`` Return: ([lng,lat], distance_m, used_edges)——used_edges 为该段
+      实走路网边的**双向标记**集合（供 keep 下一轮 avoid）；退直线时为 空集。
+    """
+    fa = _nearest_node(graph, lat1, lng1, mode)
+    fb = _nearest_node(graph, lat2, lng2, mode)
+    path = _a_star(graph, fa, fb, mode, profile, pois, avoid_edges)
+    if path and len(path) >= 2:
+        seg_c = [[graph.nodes[n][1], graph.nodes[n][0]] for n in path]
+        seg_m = 0.0
+        for j in range(len(path) - 1):
+            e = _edges_between(graph, path[j], path[j + 1])
+            if e is not None:
+                seg_m += e.distance_m
+        if want_edges:
+            return seg_c, seg_m, _path_edges(graph, path)
+        return seg_c, seg_m
+    straight = [[lng1, lat1], [lng2, lat2]]
+    fallback_m = haversine_km(lat1, lng1, lat2, lng2) * 1000.0
+    if want_edges:
+        return straight, fallback_m, set()
+    return straight, fallback_m
+
+
+def _route_seq(
+    graph: RoutingGraph,
+    seq_latlon: list[tuple[float, float]],
+    mode: str, profile: str, pois: list[tuple[float, float]] | None,
+    avoid_edges: set[tuple[int, int]] | None = None,
+) -> tuple[list[list[float]], float]:
+    """沿 (lat,lng) 序列逐子段走路网；eq 不可达子段直线。拼接返回 [lng,lat] + 总米。"""
+    out: list[list[float]] = []
+    total_m = 0.0
+    for i in range(len(seq_latlon) - 1):
+        lat1, lng1 = seq_latlon[i]
+        lat2, lng2 = seq_latlon[i + 1]
+        sub, sub_m = _route_pair(graph, lat1, lng1, lat2, lng2, mode, profile, pois, avoid_edges)
+        total_m += sub_m
+        if out and out[-1] == sub[0]:
+            out.extend(sub[1:])
+        else:
+            out.extend(sub)
+    return out, total_m
+
+
+def _compute_segments(
+    graph: RoutingGraph,
+    located: list[dict[str, Any]],
+    manual: dict[str, dict[str, Any]],
+    mode: str,
+    profile: str,
+    pois: list[tuple[float, float]] | None,
+    avoid_edges: set[tuple[int, int]] | None = None,
+    want_edges: bool = False,
+) -> tuple[list[list[float]], float, set[tuple[int, int]] | None]:
+    """按 located 相邻点对逐段拼线（重算与备选路由共用）。
+
+    语义与 recalc 完全一致：
+    - 该点对有手绘段 → 用手绘线（引擎不过问）；**不传 avoid、want_edges 时也不回收边**
+      （用户固化段在各候选间恒定，不污染 avoid 集）。
+    - 否则引擎算路（可带 avoid 惩罚）；引擎不可达 → 保留两点直线（used 记空集）。
+    - 拼接去重公共端点；有坐标点不足 2 个 → ValueError。
+    Returns: (coords, total_m, used_edges|None)；want_edges=True 才收集 used_edges。
+    """
+    coords: list[list[float]] = []
+    total_m = 0.0
+    used: set[tuple[int, int]] = set()
+    for i in range(0, len(located) - 1):
+        a, b = located[i], located[i + 1]
+        seg = manual.get(_seg_key(a, b))
+        if seg:
+            line = seg.get("line") or {}
+            seg_coords = line.get("coordinates") or []
+            if len(seg_coords) >= 2:
+                seq_latlon = [(c[1], c[0]) for c in seg_coords]  # [lng,lat] → (lat,lng)
+                seg_c, seg_m = _route_seq(graph, seq_latlon, mode, profile, pois or None)
+            else:
+                seg_c, seg_m = _route_pair(
+                    graph, a["lat"], a["lng"], b["lat"], b["lng"], mode, profile, pois or None
+                )
+        else:
+            if want_edges:
+                seg_c, seg_m, seg_used = _route_pair(
+                    graph, a["lat"], a["lng"], b["lat"], b["lng"],
+                    mode, profile, pois or None, avoid_edges, want_edges=True,
+                )
+                used.update(seg_used)
+            else:
+                seg_c, seg_m = _route_pair(
+                    graph, a["lat"], a["lng"], b["lat"], b["lng"], mode, profile, pois or None, avoid_edges
+                )
+        total_m += seg_m
+        if coords and coords[-1] == seg_c[0]:
+            coords.extend(seg_c[1:])
+        else:
+            coords.extend(seg_c)
+    if len(coords) < 2:
+        raise ValueError("有坐标点不足 2 个，无法生成路线，请补充途经点")
+    return coords, total_m, (used if want_edges else None)
+
+
+def _coords_key(coords: list[list[float]]) -> tuple[tuple[float, float], ...]:
+    """候选去重键：坐标 4 位小数（~11m），吃掉两端几十米的近重复。"""
+    return tuple((round(c[0], 4), round(c[1], 4)) for c in coords)
+
+
+# 备选里程护栏倍率：真实里程 > 基线×该值 → 判定为"为绕而绕"的畸形长线，丢弃并终止。
+# 取 4.0 而非更紧：合法的河流绿道/绕行礼让往往比主干道直行多 3 倍以上（fixture 里 9km vs 2.5km）。
+_MAX_ALT_DIST_RATIO = 4.0
+
+
+def _compute_candidates(
+    graph: RoutingGraph,
+    located: list[dict[str, Any]],
+    manual: dict[str, dict[str, Any]],
+    mode: str,
+    profile: str,
+    pois: list[tuple[float, float]] | None,
+    count: int,
+) -> list[dict[str, Any]]:
+    """按「性格 profile」各算一条候选（纯函数，不落库；备选与草稿共用）。
+
+    - 每条性格 = 一套转角/切换权重（routing._ALT_PROFILES，可扩展）；候选之间**允许共用
+      路段**——不做"已用边惩罚"，只在性格不同处自然分叉（更贴近真实多方案，也避免惩罚
+      压塌启发式导致 A* 爆炸）。第一条为首选性格（省时顺直）。
+    - 里程护栏：真实里程 > 首选×_MAX_ALT_DIST_RATIO 的畸形长线丢弃。
+    - 去重：同坐标线只留一条。
+    - 手绘段（manual 传参）各候选恒定。
+    """
+    from .routing import _ALT_PROFILES
+
+    limit = max(1, min(int(count or 3), 5))
+    profiles = list(_ALT_PROFILES) or [profile]  # 空注册表兜底用传入性格
+    candidates: list[dict[str, Any]] = []
+    seen: set[Any] = set()
+    baseline_km: float | None = None
+    for prof in profiles:
+        if len(candidates) >= limit:
+            break
+        try:
+            coords, total_m, _ = _compute_segments(graph, located, manual, mode, prof, pois or None)
+        except AStarBudgetExceeded:
+            continue  # 该性格超预算：跳过（不画直线误导），保留其它性格的候选
+        distance_km = round(total_m / 1000.0, 1)
+        if baseline_km is None:
+            baseline_km = distance_km
+        elif distance_km > baseline_km * _MAX_ALT_DIST_RATIO:
+            continue  # 畸形长线（为绕而绕）丢弃
+        ck = _coords_key(coords)
+        if ck in seen:
+            continue
+        seen.add(ck)
+        candidates.append(
+            {
+                "line": {"type": "LineString", "coordinates": coords},
+                "distance_km": distance_km,
+                "time_min": route_time_min(graph, coords, mode),
+            }
+        )
+    return candidates
+
+
+def _parse_manual_segments(raw: str | None) -> dict[str, dict[str, Any]]:
+    """解析 manual_segments JSON（损坏/空 → {}）。"""
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for key, seg in data.items():
+        if isinstance(seg, dict) and seg.get("line"):
+            out[str(key)] = seg
+    return out
+
+
+def _line_km(coords: list[list[float]]) -> float:
+    """GeoJSON 线（[lng,lat]）球面长 km。"""
+    m = 0.0
+    for i in range(len(coords) - 1):
+        lng1, lat1 = coords[i]
+        lng2, lat2 = coords[i + 1]
+        m += haversine_km(lat1, lng1, lat2, lng2)
+    return m
+
+
 def _parse_geojson(raw: str | None) -> Any | None:
     if not raw:
         return None
@@ -869,15 +1516,34 @@ def _parse_geojson(raw: str | None) -> Any | None:
         return None
 
 
+def _parse_loop_center(raw: str | None) -> dict[str, Any] | None:
+    """解析 loop_center JSON（空/损坏/非 dict/缺坐标 → None）。"""
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    lat, lng = data.get("lat"), data.get("lng")
+    if lat is None or lng is None:
+        return None
+    return {"name": data.get("name") or "", "lat": lat, "lng": lng}
+
+
 def _routebook_header(b: RouteBook) -> dict[str, Any]:
     return {
         "id": b.id,
         "name": b.name,
         "mode": b.mode,
-        "preset": b.preset,
         "mileage_km": b.mileage_km,
         "mileage_manual": b.mileage_manual,
+        "duration_min": b.duration_min,
         "geometry": {"source": b.geometry_source, "geojson": _parse_geojson(b.geometry_json)},
+        "manual_segments": _parse_manual_segments(b.manual_segments),
+        "loop": bool(b.loop),
+        "loop_center": _parse_loop_center(b.loop_center),
         "created_epoch": b.created_epoch,
         "updated_epoch": b.updated_epoch,
     }
@@ -892,6 +1558,7 @@ def _routebook_dict(
 def _point_dict(p: RoutePoint) -> dict[str, Any]:
     return {
         "id": p.id,
+        "seq": p.seq,
         "name": p.name,
         "lat": p.lat,
         "lng": p.lng,

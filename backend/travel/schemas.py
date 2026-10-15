@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -136,21 +136,86 @@ class RouteStopIn(BaseModel):
 class RouteBookIn(BaseModel):
     name: str
     mode: Literal["driving", "cycling", "walking"] = "driving"
-    preset: str = "balanced"
     points: list[RoutePointIn] = []
     stops: list[RouteStopIn] = []
+    loop: bool = False
+    loop_center: str | None = None  # JSON {name,lat,lng}
 
 
 class RouteBookPatch(BaseModel):
     name: str | None = None
     mode: Literal["driving", "cycling", "walking"] | None = None
-    preset: str | None = None
     mileage_km: float | None = None
     mileage_manual: bool | None = None
+    duration_min: float | None = None  # 预估骑行/行驶时间（分钟）
     geometry_source: Literal["engine", "override"] | None = None
     geometry_json: str | None = None
+    manual_segments: str | None = None  # JSON { "<minPointId>:<maxPointId>": {a,b,line} }
+    loop: bool | None = None  # 环线模式（显式）
+    loop_center: str | None = None  # JSON {name,lat,lng}；空串 "" = 清除（PATCH 过滤 None，无法送 null）
     points: list[RoutePointIn] | None = None
-    stops: list[RouteStopIn] | None = None
+
+
+class RoutePlanIn(BaseModel):
+    """无状态规划（草稿/已存在共用）：点/停靠/手绘段全部随请求传入，不落库。
+
+    manual_segments 为 raw JSON 字符串，key 用点序 pair（"<seqA>:<seqB>"，seq=全点数组下标）。
+    """
+
+    mode: Literal["driving", "cycling", "walking"] = "driving"
+    points: list[RoutePointIn] = []
+    stops: list[RouteStopIn] = []
+    manual_segments: str | None = None
+
+
+class RouteProfileIn(BaseModel):
+    """无状态海拔/坡度剖面：仅需一条线坐标（[lng,lat]），不落库。"""
+
+    line: dict[str, Any] | None = None
+
+
+class RouteLoopIn(BaseModel):
+    """无状态环线规划（环线模式）：锚点 + 可选环绕中心/途经点，不落库。
+
+    环绕中心（center 带坐标）→ 包围该点的最小路网环（绕景区/环湖），起点取环上离锚点最近处；
+    无途经点 → 多源 BFS 收割 小/中/大 环候选；有途经点 → 闭合链（锚点→途经…→锚点）。
+    manual_segments 为 raw JSON，key 用点序 pair。
+    """
+
+    mode: Literal["driving", "cycling", "walking"] = "driving"
+    anchor: RoutePointIn
+    waypoints: list[RoutePointIn] = []
+    stops: list[RouteStopIn] = []
+    center: RoutePointIn | None = None
+    manual_segments: str | None = None
+
+
+class RegionCityIn(BaseModel):
+    """区域取数投入：一个带坐标的城市（{id?, name, lat, lng}）。"""
+
+    id: int | None = None
+    name: str = ""
+    lat: float
+    lng: float
+
+
+class RegionEnsureIn(BaseModel):
+    """触发"确保规划区域产物就绪"（切城市取数管线）。"""
+
+    city: RegionCityIn
+
+
+class TilePlanIn(BaseModel):
+    """底图只读规划：给一个视口/路线 bbox（(s,w,n,e)），看是否已覆盖、缺不缺 PBF。"""
+
+    bbox: list[float] | None = None
+
+
+class TileEnsureIn(BaseModel):
+    """底图按需补切：``allow_download=False`` 只用本地 PBF（缺则标 needs_download）。"""
+
+    bbox: list[float]
+    allow_download: bool = False
 
 
 class ParseIn(BaseModel):

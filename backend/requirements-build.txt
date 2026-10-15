@@ -1,2 +1,11 @@
-# M4 路书：区域路网包构建（构建时可选在线依赖；运行时惰性导入，不装不影响 app）
+# 构建时可选在线依赖（M4 路网包 + M5 林荫/坡度 + 3D 地形）；运行时惰性导入，不装不影响 app。
+# pyrosm  → PBF→RoutingGraph（build-routing-pack.sh）
+# rasterio → 读 WorldCover/DEM 等栅格（wheel 自带 GDAL，能读 LERC 压缩的 COG）——林荫/坡度
+# numpy    → 栅格批量采样（rasterio 的伴生依赖，显式声明防缺）
+# pmtiles  → 提供 pmtiles-convert：把 z/x/y DEM PNG 瓦片打成 terrain.pmtiles（3D 地形）
+# matplotlib → 从 DEM 提等高线（contours.py；构建时）
 pyrosm
+numpy
+rasterio
+pmtiles
+matplotlib

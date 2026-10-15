@@ -13,12 +13,13 @@ fi
 
 run_backend() {
   echo "==> 后端 pytest（tests/backend）"
-  ( cd backend && PYTHONPATH=.:.pylibs python3 -m pytest ../tests/backend -q )
+  # 本机默认 python3 可能是 3.9，pytest 需要 3.10+；用 PYTHON=python3.12 覆盖（见 memory）
+  ( cd backend && PYTHONPATH=.:.pylibs "${PYTHON:-python3}" -m pytest ../tests/backend -q )
 }
 
 run_frontend() {
   echo "==> 前端 node --test（tests/frontend）"
-  node --test tests/frontend/logic.test.js
+  node --test tests/frontend/logic.test.js tests/frontend/logic-routebook.test.js
 }
 
 SCOPE="${1:-all}"

@@ -583,31 +583,3 @@ def enforce_temp_cap(
         total -= s
         with _TEMP_LOCK:
             _TEMP_LAST_USED.pop(p.stem, None)
-
-
-def _selftest_center() -> None:
-    """自检：成都中心 z0-14 覆盖 + 取中心 z8 瓦片解压出 MVT。"""
-    reader = PmtilesReader(Path("travel_data/tiles/region.pmtiles"))
-    try:
-        clat, clon = 30.67, 104.07
-        ok = []
-        for z in range(0, 15):
-            nz = 2**z
-            x = int((clon + 180) / 360 * nz)
-            y = int((1 - math.asinh(math.tan(math.radians(clat))) / math.pi) / 2 * nz)
-            data = reader.tile(z, x, y)
-            ok.append(1 if data else 0)
-            print(f"  z{z} ({x},{y}): {'有' if data else '无'} len={len(data) if data else 0}")
-        print(f"成都中心 z0-14 覆盖 {sum(ok)}/15")
-        print(f"header bounds={reader.bounds} zoom={reader.minzoom}-{reader.maxzoom}")
-    finally:
-        reader.close()
-
-
-if __name__ == "__main__":
-    import sys
-
-    if "--coverage" in sys.argv:
-        _selftest_center()
-    else:
-        print("用法: PYTHON=python3.12 python3.12 -m travel.tileserver --coverage  自检中心瓦片覆盖")

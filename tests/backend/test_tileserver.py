@@ -292,10 +292,6 @@ def test_endpoint_regions_ensure_does_not_download(tmp_path, monkeypatch):
     monkeypatch.setattr("travel.api.resolve_extract", lambda lat, lng: None)
     monkeypatch.setattr("travel.region_acquirers._GEOFABRIK_INDEX.resolve_extract_url", lambda lat, lng: None)
     # Overpass 降级也打掉（避免真联网）
-    def _no_overpass(*a, **k):
-        raise RuntimeError("offline")
-
-    monkeypatch.setattr("travel.overpass_build.fetch_overpass_roads", _no_overpass)
     client = TestClient(create_app(tmp_path))
     with client as c:
         jid = c.post("/api/regions/ensure", json={"city": {"name": "成都", "lat": 30.6, "lng": 104.0}}).json()["job_id"]

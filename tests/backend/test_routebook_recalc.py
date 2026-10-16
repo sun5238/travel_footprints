@@ -78,7 +78,7 @@ def test_recalc_unroutable_raises(archive_with_graph: Archive):
 
 def test_recalc_requires_graph(archive: Archive):
     book = archive.create_routebook("x", points=[S, E])
-    with pytest.raises(ValueError, match="未配置路网"):
+    with pytest.raises(ValueError, match="无可用路网"):
         archive.recalc_routebook(book["id"])
 
 
@@ -101,7 +101,7 @@ def test_routebook_recalc_api_without_graph_400(client):
     ).json()
     resp = client.post(f"/api/routebooks/{book['id']}/recalc")
     assert resp.status_code == 400
-    assert "未配置路网" in resp.json()["detail"]
+    assert "无可用路网" in resp.json()["detail"]
 
 
 def test_routebook_recalc_missing_400(client):

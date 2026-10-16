@@ -55,6 +55,7 @@ def test_route_plan_stateless_profile(client_with_graph, monkeypatch):
     data = r.json()
     assert set(data) == {
         "profile", "climbs", "total_km", "ascent_m", "avg_slope_pct", "max_slope_pct", "difficulty",
+        "quality",
     }
     assert data["total_km"] > 0
     assert data["profile"][0]["d_km"] == 0.0
@@ -93,7 +94,7 @@ def test_route_plan_stateless_errors(client_with_graph):
 def test_route_plan_stateless_no_graph(client):
     r = client.post("/api/planner/plan", json={"points": [S, E]})
     assert r.status_code == 400
-    assert "未配置路网图" in r.json()["detail"]
+    assert "无可用路网图" in r.json()["detail"]
 
 
 # ---------- 环线 /planner/loop ----------
@@ -134,7 +135,7 @@ def test_route_loop_errors(client_with_graph):
 def test_route_loop_no_graph(client):
     r = client.post("/api/planner/loop", json={"mode": "cycling", "anchor": ANCHOR})
     assert r.status_code == 400
-    assert "未配置路网图" in r.json()["detail"]
+    assert "无可用路网图" in r.json()["detail"]
 
 
 def _square_enclosing_app(data_root):

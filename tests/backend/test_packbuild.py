@@ -6,8 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from travel.packbuild import classify_highway, pbf_to_graph
-from travel.routing import RouteEdge, RoutingGraph, load_pack, save_pack
+from travel.packbuild import classify_highway, pbf_to_graph, safety_code, surface_code
 from travel.store import Archive
 
 S = {"name": "S", "lat": 30.0, "lng": 100.0, "pos_kind": "exact"}
@@ -40,6 +39,50 @@ def test_classify_highway(tag: str, want):
     assert classify_highway(tag) == want
 
 
+# ---------- 路面质量码 / 路权安全码（评分用）----------
+
+@pytest.mark.parametrize(
+    "surface,smoothness,tracktype,want",
+    [
+        ("asphalt", None, None, 5), ("concrete", "excellent", None, 5),
+        ("paving_stones", None, None, 4), ("sett", None, None, 4),
+        ("compacted", None, None, 3), ("gravel", None, None, 3),
+        (None, None, "grade1", 3),
+        ("ground", None, None, 2), ("grass", None, None, 2),
+        (None, None, "grade3", 2),
+        (None, None, "grade5", 1),
+        ("asphalt", "horrible", None, 1),   # 恶劣 smoothness 下压
+        ("asphalt", "very_bad", None, 2),
+        ("asphalt", "fair", None, 4),
+        (None, None, None, 0),              # 全缺 → 未知
+    ],
+)
+def test_surface_code(surface, smoothness, tracktype, want):
+    assert surface_code(surface, smoothness, tracktype) == want
+
+
+@pytest.mark.parametrize(
+    "category,tags,want",
+    [
+        ("cycleway", {}, 5),
+        ("residential", {"bicycle_road": "yes"}, 5),
+        ("path", {"segregated": "yes"}, 5),
+        ("residential", {"cycleway": "lane"}, 4),
+        ("residential", {"maxspeed": "30"}, 4),
+        ("residential", {"maxspeed": "50"}, 3),
+        ("path", {"bicycle": "designated"}, 4),
+        ("service", {}, 3),
+        ("tertiary", {"lit": "yes"}, 3),
+        ("tertiary", {}, 2),
+        ("secondary", {}, 2),
+        ("primary", {}, 1),
+        ("trunk", {}, 1),
+    ],
+)
+def test_safety_code(category, tags, want):
+    assert safety_code(category, tags) == want
+
+
 # ---------- pyrosm 缺失时给清晰报错 ----------
 
 def test_pbf_to_graph_without_pyrosm_raises_informative():
@@ -51,44 +94,16 @@ def test_pbf_to_graph_without_pyrosm_raises_informative():
         pbf_to_graph(Path("/nonexistent"))
 
 
-# ---------- 区域包文件 + Archive 自动载包 ----------
+# ---------- 区域包文件往返 + 无图报错 ----------
 
-def test_archive_recalc_autoloads_pack_file(data_root: Path, greenway_graph):
-    """把图存为数据根 routing/pack.json，Archive 不带注入图也能重算。"""
-    save_pack(greenway_graph, data_root / "routing" / "pack.json")
-    archive = Archive(data_root)
-    try:
-        book = archive.create_routebook(
-            "骑行", mode="cycling", points=[S, E]
-        )
-        recalced = archive.recalc_routebook(book["id"])
-        assert recalced["mileage_km"] == 2.5
-    finally:
-        archive.close()
-
-
-def test_recalc_still_requires_pack_without_file(archive: Archive):
+def test_recalc_requires_graph_without_injection(archive: Archive):
     book = archive.create_routebook("x", points=[S, E])
-    with pytest.raises(ValueError, match="未配置路网"):
+    with pytest.raises(ValueError, match="无可用路网"):
         archive.recalc_routebook(book["id"])
 
 
-def test_build_roundtrip_matches_source_graph(data_root: Path, greenway_graph):
-    """save→load 后与源图行为一致（用 greenway 档重算验证）。"""
-    save_pack(greenway_graph, data_root / "routing" / "pack.json")
-    loaded = load_pack(data_root / "routing" / "pack.json")
-    assert loaded.nodes == greenway_graph.nodes
-    assert loaded.adj[0][0].target == 1 and loaded.adj[0][0].category == "tertiary"
 
 
-def test_import_packbuild_cli_help(capfd):
-    from travel.packbuild import main
-
-    with pytest.raises(SystemExit) as exc:
-        main(["--help"])
-    assert exc.value.code == 0
-    out, _err = capfd.readouterr()
-    assert "--pbf" in out and "--out" in out
 
 # ---------- highway 取值覆盖性（以 OSM Carto 线型图例为基准）----------
 

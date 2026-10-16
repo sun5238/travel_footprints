@@ -7,7 +7,7 @@
 （``dem.py``），本模块的下载用于**预置走廊 raw**（也作 ``dem.py`` 的本地命中层与
 ``slope.py``/``contours.py`` 的采样源）。垂直放大交给前端运行期 ``terrain.exaggeration``。
 
-与 Overpass/WorldCover 同语义：用户主动下载的区域栅格，落数据根下，增量跳过已存在。
+用户主动下载的区域栅格数据，落数据根下，增量跳过已存在。
 纯函数 ``tile_range``（Web-Mercator 切块）/``count_tiles`` 可测试；下载为构建时行为
 （顶层不 import httpx，运行时不加载）。
 """
@@ -20,7 +20,6 @@ import subprocess
 from pathlib import Path
 
 from .config import resolve_data_root
-from .routing import load_pack
 
 # 数据源与默认范围。raw 层同时喂：slope.py（z13 采样）+ 后端 /api/dem 代理（前端 z≤11）。
 # 故默认仍下到 z13（走廊内，量小）；前端 3D/山影只用 z≤11（~90m，省流量）。
@@ -107,8 +106,8 @@ def count_tiles(bbox: tuple[float, float, float, float], min_zoom: int, max_zoom
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description="下载 raw terrarium DEM 瓦片（3D/2D 共用）")
     ap.add_argument("--data-root", default=None, help="数据根（默认 TRAVEL_DATA_ROOT 或 ./travel_data）")
-    ap.add_argument("--region", default="chengdu", help="规划区域 id（推断 bbox，默认）")
-    ap.add_argument("--bbox", default=None, help="形如 s,w,n,e，覆盖 --region")
+    ap.add_argument("--bbox", default=None, help="范围 s,w,n,e（与 --pbf 二选一）")
+    ap.add_argument("--pbf", default=None, help="本地 OSM PBF，用其 header bbox 定范围")
     ap.add_argument("--min-zoom", type=int, default=DEFAULT_MIN_ZOOM)
     ap.add_argument("--max-zoom", type=int, default=DEFAULT_MAX_ZOOM)
     args = ap.parse_args(argv)
@@ -116,17 +115,15 @@ def main(argv: list[str] | None = None) -> None:
     root = resolve_data_root(args.data_root)
     if args.bbox:
         south, west, north, east = (float(v) for v in args.bbox.split(","))
+    elif args.pbf:
+        from . import pbfstore
+
+        bb = pbfstore.read_pbf_bbox(args.pbf)
+        if bb is None:
+            raise ValueError(f"读不出 PBF header bbox: {args.pbf}")
+        south, west, north, east = bb
     else:
-        pack = root / "regions" / args.region / "pack.json"
-        if not pack.exists():
-            pack = root / "routing" / "pack.json"
-        if not pack.exists():
-            raise ValueError(f"路网包不存在: {pack}（用 --bbox 显式指定，或先构建区域包）")
-        print(f"==> 载入路网包推断 bbox: {pack}")
-        graph = load_pack(pack)
-        lats = [c[0] for c in graph.nodes.values()]
-        lngs = [c[1] for c in graph.nodes.values()]
-        south, west, north, east = min(lats), min(lngs), max(lats), max(lngs)
+        raise ValueError("需要 --bbox 或 --pbf（用其 header bbox 定范围）")
     bbox = (south, west, north, east)
     print(f"    bbox(s,w,n,e): {south:.4f}, {west:.4f}, {north:.4f}, {east:.4f}")
 

@@ -99,3 +99,28 @@ def test_delete_rejects_traversal_and_non_pbf(tmp_path):
         ps.delete(tmp_path / "root", "../outside.pbf")  # 越界
     with pytest.raises(ValueError):
         ps.delete(tmp_path, "pbf/not-a-pbf.txt")
+
+# ---------- list_intersecting / covers（跨 PBF） ----------
+
+def test_list_intersecting_and_covers_single(tmp_path):
+    mk_osm_pbf(tmp_path / "pbf" / "sichuan.osm.pbf", SICHUAN)
+    mk_osm_pbf(tmp_path / "pbf" / "chengdu.osm.pbf", (30.4, 103.8, 30.9, 104.3), raw=True)
+    # 单块包含 → covers 只给最合适的（小框那块）
+    q = (30.5, 103.9, 30.6, 104.0)
+    cov = ps.covers(tmp_path, q)
+    assert len(cov) == 1 and cov[0].name == "chengdu.osm.pbf"
+
+
+def test_covers_returns_multiple_when_crossing(tmp_path):
+    # 两块相邻省份，走廊跨边界 → 没有单块包含 → 返回相交的多块
+    mk_osm_pbf(tmp_path / "pbf" / "west.osm.pbf", (30.0, 100.0, 31.0, 104.0))
+    mk_osm_pbf(tmp_path / "pbf" / "east.osm.pbf", (30.0, 104.0, 31.0, 108.0), raw=True)
+    q = (30.2, 103.5, 30.8, 104.5)
+    cov = ps.covers(tmp_path, q)
+    assert {p.name for p in cov} == {"west.osm.pbf", "east.osm.pbf"}
+    assert len(ps.list_intersecting(tmp_path, q)) == 2
+
+
+def test_covers_empty_when_none(tmp_path):
+    mk_osm_pbf(tmp_path / "pbf" / "far.osm.pbf", (10.0, 50.0, 11.0, 51.0))
+    assert ps.covers(tmp_path, (30.0, 103.0, 31.0, 104.0)) == []

@@ -1,11 +1,11 @@
-"""区域取数（Strategy 模式，两类源解耦）：业务层只依赖 `RegionSource` 抽象。
+"""区域取数（Strategy 模式）：业务层只依赖 `RegionSource` 抽象。
 
-取数策略（DESIGN §7.1）：PBF 源优先（一次下载整块 → packbuild --bbox 建路网，
-全离线最完整）；不可达时降级 Overpass + 在线瓦片（路网用 Overpass 现拉现建 pack
-落盘缓存；瓦片为显示层在线兜底，本源不产瓦片）。
+取数策略：**本地 PBF 源**（`GeofabrikPbfSource`）——切矢量底图瓦片，全离线。
+**不建路网包**：路网图在规划时按需在内存中构建（见 `store._ensure_corridor_graph`），
+不落盘、不预建整市；本地无 PBF → `RegionUnavailable`（提示去设置页下载，不联网）。
 
-两种源互不感知、各自实现 `ensure_region`；`acquire_region` 按注册表顺序尝试、
-首个成功即返回，全部失败抛 `RegionUnavailable`。产物统一落盘 `regions/<city_id>/`。
+`acquire_region` 按注册表顺序尝试、首个成功即返回，全部失败抛 `RegionUnavailable`。
+底图产物落盘 `regions/<city_id>/`（低档省全域 + 高档 0.5° 网格格）。
 """
 
 from __future__ import annotations
@@ -17,7 +17,6 @@ from typing import Any, Callable
 
 from . import pbfstore
 from . import tilebuild as tb
-from .routing import save_pack
 from .tilebuild import cells_of_bbox, grid_cell  # 供调用方/测试沿用「取数侧」入口
 
 # 进度回调：(消息, 0..1)
@@ -35,9 +34,8 @@ class RegionUnavailable(Exception):
 class RegionSpec:
     """一次取数的目标描述。
 
-    - geofabrik_url：Geofabrik 索引解析出的最合适 extract 的 PBF URL（任意国家）；
-      空 = 该源跳过、退化 Overpass。
-    - bbox：Overpass 拉取范围 (south, west, north, east)；None 时由城市中心推导。
+    - geofabrik_url：Geofabrik 索引解析出的最合适 extract 的 PBF URL（任意国家）。
+    - bbox：(south, west, north, east)；None 时由城市中心推导（`city_bbox`）。
     """
 
     city_id: str
@@ -51,21 +49,20 @@ class RegionSpec:
 
 @dataclass
 class RegionProducts:
-    """取数产出的产物路径（None = 该源不产这件产物，如 Overpass 不给瓦片）。
+    """取数产出的产物路径。
 
-    ``tiles_error``：底图切片**非致命**失败的原因（缺 tilemaker / 无 PBF 等）——路网包照常
-    可用，仅底图留白并提示；不阻塞规划。
+    ``tiles_error``：底图切片**非致命**失败的原因（缺 tilemaker / 无 PBF 等）——
+    仅底图留白并提示；不阻塞规划。
     """
 
     source: str
-    pack_path: Path | None = None
     tiles_path: Path | None = None
     place_index_path: Path | None = None
     tiles_error: str | None = None
 
 
 def city_bbox(lat: float, lng: float, half_deg: float = 0.25) -> tuple[float, float, float, float]:
-    """城市中心 → 一个粗 bbox（Half_deg 约 ±28km，避免 Overpass 整市 504）。"""
+    """城市中心 → 一个粗 bbox（Half_deg 约 ±28km）。"""
     return (lat - half_deg, lng - half_deg, lat + half_deg, lng + half_deg)
 
 
@@ -118,7 +115,7 @@ def _ensure_vector_tiles(
     低档省全域 z0–10 + 高档 0.5° 网格格 z11–16 的切片统一走 ``tilebuild.slice_low_and_high``
     （与 ``/api/tiles/ensure``、``/api/pbf/download`` 同一实现）。
 
-    **任何异常都不抛**：返回 ``(None, err)`` 让调用方把 ``tiles_error`` 上报——路网包照常可用。
+    **任何异常都不抛**：返回 ``(None, err)`` 让调用方把 ``tiles_error`` 上报。
     """
     try:
         bbox = spec.bbox or city_bbox(spec.lat, spec.lng)
@@ -134,10 +131,12 @@ def _ensure_vector_tiles(
 
 
 class GeofabrikPbfSource(RegionSource):
-    """PBF 源：**本地** PBF → packbuild(--bbox) 建路网 + 切底图（全离线，优先）。
+    """PBF 源：本地 PBF → **切底图**（全离线）。
 
-    **不再自动下载 PBF**（用户确认：下载只能在设置页手动触发）。本地无覆盖该区域的 PBF →
-    抛 ``RegionUnavailable``，由上层提示"去设置下载"（可继续降级 Overpass 建路网）。
+    **不建路网包**（用户决策）：路网图在规划时按需、在内存中构建（见 ``store._ensure_corridor_graph``），
+    不落盘、不预建整市。这里只负责把底图矢量瓦片备好。
+
+    **不自动下载 PBF**：本地无覆盖该区域的 PBF → 抛 ``RegionUnavailable``，提示去设置页下载。
     """
 
     name = "geofabrik"
@@ -149,76 +148,18 @@ class GeofabrikPbfSource(RegionSource):
         progress: Progress | None = None,
     ) -> RegionProducts:
         bbox = spec.bbox or city_bbox(spec.lat, spec.lng)
-        # 本地 PBF 按 header bbox 找（不认文件名）；兼容旧 URL 层级落盘（仅当文件确实在，不联网）
-        pbf = pbfstore.find_for_bbox(data_root, bbox)
-        if pbf is None and spec.geofabrik_url:
+        # 本地 PBF 按 header bbox 找（不认文件名）；单块包含 → 该块，跨省 → 多块。
+        pbfs = pbfstore.covers(data_root, bbox)
+        if not pbfs and spec.geofabrik_url:
             cand = data_root / "pbf" / spec.geofabrik_url.split("//", 1)[-1].lstrip("/")
             if cand.exists():
-                pbf = cand
-        if pbf is None:
+                pbfs = [cand]
+        if not pbfs:
             raise RegionUnavailable("本地无该区域 PBF，请在「设置 → 离线地图数据」下载对应省份 PBF")
 
-        pack = data_root / "regions" / spec.city_id / "pack.json"
-        if pack.exists():
-            if progress:
-                progress("Geofabrik 产物缓存命中", 1.0)
-        else:
-            try:
-                if progress:
-                    progress("Geofabrik：构建路网包…", 0.8)
-                # 与 build-routing-pack.sh 同口径：pyrosm 读 PBF → RoutingGraph（--bbox 局限本域）
-                from .packbuild import pbf_to_graph
-
-                # spec.bbox 是 Overpass 顺序 (s,w,n,e)；pyrosm 要 (w,s,e,n=minlon,minlat,maxlon,maxlat)
-                py_bbox = (
-                    (spec.bbox[1], spec.bbox[0], spec.bbox[3], spec.bbox[2]) if spec.bbox else None
-                )
-                graph = pbf_to_graph(pbf, bbox=py_bbox)
-                pack.parent.mkdir(parents=True, exist_ok=True)
-                save_pack(graph, pack)
-                if progress:
-                    progress("Geofabrik：建包完成", 1.0)
-            except Exception as exc:
-                raise RegionUnavailable(f"Geofabrik 获取失败: {exc}") from exc
-
-        # pack 命中与否都尝试补切底图（本地 PBF 在则切；失败只记 tiles_error，不阻塞）
-        tiles_path, tiles_error = _ensure_vector_tiles(spec, data_root, pbf, progress)
-        return RegionProducts(
-            source=self.name, pack_path=pack, tiles_path=tiles_path, tiles_error=tiles_error
-        )
-
-
-class OverpassSource(RegionSource):
-    """Overpass 源：按城市 bbox 现拉路网 → 建 pack 落盘缓存（不产瓦片，显示层在线瓦片兜底）。"""
-
-    name = "overpass"
-
-    def ensure_region(
-        self,
-        spec: RegionSpec,
-        data_root: Path,
-        progress: Progress | None = None,
-    ) -> RegionProducts:
-        pack = data_root / "regions" / spec.city_id / "pack.json"
-        if pack.exists():
-            if progress:
-                progress("Overpass 产物缓存命中", 1.0)
-            return RegionProducts(source=self.name, pack_path=pack)
-        bbox = spec.bbox or city_bbox(spec.lat, spec.lng)
-        if progress:
-            progress("Overpass：现拉路网…", 0.2)
-        try:
-            from .overpass_build import fetch_overpass_roads, overpass_json_to_graph
-
-            data = fetch_overpass_roads(bbox)
-            graph = overpass_json_to_graph(data)
-            pack.parent.mkdir(parents=True, exist_ok=True)
-            save_pack(graph, pack)
-            if progress:
-                progress("Overpass：建包完成", 1.0)
-        except Exception as exc:
-            raise RegionUnavailable(f"Overpass 获取失败: {exc}") from exc
-        return RegionProducts(source=self.name, pack_path=pack)
+        # 只备底图（多块时暂用最大那块切；规划用的路网图另行按需建）。
+        tiles_path, tiles_error = _ensure_vector_tiles(spec, data_root, pbfs[0], progress)
+        return RegionProducts(source=self.name, tiles_path=tiles_path, tiles_error=tiles_error)
 
 
 def spec_from_city(city: dict[str, Any], province: str = "") -> RegionSpec:
@@ -232,7 +173,8 @@ def spec_from_city(city: dict[str, Any], province: str = "") -> RegionSpec:
     )
 
 
-DEFAULT_SOURCES: list[RegionSource] = [GeofabrikPbfSource(), OverpassSource()]
+# 运行期只备底图瓦片（本地 PBF）；路网图在规划时按需在内存建。
+DEFAULT_SOURCES: list[RegionSource] = [GeofabrikPbfSource()]
 
 
 class GeofabrikIndex:
@@ -240,7 +182,7 @@ class GeofabrikIndex:
 
     按**城市坐标**对索引条目做 bbox 点包含解析：挑出覆盖该点且 PBF 体积极最小的
     extract（即"最深/最对应的那块"）。**任意国家/任意粒度通用**，无需内建省市表；
-    索引不可达 / 无匹配 → 返回 None（PBF 源自动跳过、退化 Overpass）。
+    索引不可达 / 无匹配 → 返回 None（该次解析跳过，不联网取数）。
     """
 
     _URL = "https://download.geofabrik.de/index-v1.json"

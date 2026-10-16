@@ -952,6 +952,21 @@ button.sec {
   border-top: 1px solid var(--line);
 }
 
+.rb-stars {
+  color: #f59e0b;
+  letter-spacing: 2px;
+  font-size: 16px;
+}
+
+.rb-qchip {
+  font-size: 12px;
+  color: var(--muted, #666);
+  background: var(--bg-soft, #f2f2f0);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 1px 8px;
+}
+
 /* 看板/路书地图右上：切换城市 combobox（收起显当前城市，点击展开输入目标城市） */
 .city-fly-ctrl {
   position: relative;

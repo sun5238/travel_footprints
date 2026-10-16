@@ -45,6 +45,7 @@ from .schemas import (
     RouteLoopIn,
     RoutePlanIn,
     RouteProfileIn,
+    RouteWarmIn,
     TileEnsureIn,
     TilePlanIn,
     TripIn,
@@ -174,11 +175,10 @@ def nearest_road(request: Request, lat: float, lng: float, mode: str = "driving"
     from .routing import nearest_edge
 
     archive = _archive(request)
-    if archive._routing_graph is None:
-        archive._routing_graph = archive._load_routing_pack()
-    graph = archive._routing_graph
+    # 按点击点取图（当前图覆盖即用；否则按该点小走廊建）——无图/建不出 → 回退当前图。
+    graph = archive._graph_for_points([{"lat": lat, "lng": lng}], mode) or archive._routing_graph
     if graph is None:
-        raise HTTPException(status_code=400, detail="未配置路网图（请先建区域路网包）")
+        raise HTTPException(status_code=400, detail="无可用路网图（本地无覆盖该区域的 PBF）")
     hit = nearest_edge(graph, lat, lng, mode)
     if hit is None:
         raise HTTPException(status_code=400, detail="该模式下无可走道路（可能断网/无路网数据）")
@@ -440,6 +440,15 @@ def route_segments_metrics(routebook_id: int, request: Request) -> dict[str, obj
         raise _bad(exc) from exc
 
 
+@router.get("/routebooks/{routebook_id}/quality")
+def route_routebook_quality(routebook_id: int, request: Request) -> dict[str, object]:
+    """骑行路线质量评分（1–5 星 + 四维分项）。需路网包。"""
+    try:
+        return _archive(request).routebook_quality(routebook_id)
+    except ValueError as exc:
+        raise _bad(exc) from exc
+
+
 @router.post("/routebooks/{routebook_id}/recalc")
 def recalc_routebook(
     routebook_id: int,
@@ -529,6 +538,116 @@ def plan_draft_profile(payload: RouteProfileIn, request: Request) -> dict[str, o
         raise _bad(exc) from exc
 
 
+_WARM_INFLIGHT: dict[str, str] = {}
+_WARM_LOCK = threading.Lock()
+
+
+def _warm_key(payload: "RouteWarmIn") -> str:
+    """按本次规划的点集合 bbox 做去重键（同走廊并发只建一次）。"""
+    pts: list[tuple[float, float]] = []
+    for src in (payload.anchor, payload.center, *(payload.waypoints or []), *(payload.points or [])):
+        if src is not None and src.lat is not None and src.lng is not None:
+            pts.append((src.lat, src.lng))
+    if not pts:
+        return "empty"
+    lats = [p[0] for p in pts]
+    lngs = [p[1] for p in pts]
+    return f"{payload.mode}|{min(lats):.4f},{min(lngs):.4f},{max(lats):.4f},{max(lngs):.4f}"
+
+
+def _warm_points(payload: "RouteWarmIn") -> list[dict[str, Any]]:
+    """预热要用的点序列：环线=锚点+途经点；否则=points。"""
+    if payload.anchor is not None and payload.anchor.lat is not None:
+        return [payload.anchor.model_dump()] + [w.model_dump() for w in (payload.waypoints or [])]
+    return [p.model_dump() for p in (payload.points or [])]
+
+
+def _warm_loop(payload: "RouteWarmIn") -> dict[str, Any] | None:
+    """环线预热参数（无锚点 → None）。"""
+    if payload.anchor is None or payload.anchor.lat is None or payload.anchor.lng is None:
+        return None
+    from .store import _loop_radius_km
+
+    chain = _warm_points(payload)
+    ap = (payload.anchor.lat, payload.anchor.lng)
+    cp = (
+        (payload.center.lat, payload.center.lng)
+        if payload.center is not None and payload.center.lat is not None and payload.center.lng is not None
+        else None
+    )
+    located = [(p["lat"], p["lng"]) for p in chain if p.get("lat") is not None]
+    return {
+        "anchor": ap, "center": cp, "mode": payload.mode,
+        "radius_km": _loop_radius_km(ap, located + ([cp] if cp else []), payload.max_perimeter_km),
+        "min_perimeter_km": 10.0, "max_perimeter_km": payload.max_perimeter_km, "max_candidates": 4,
+    }
+
+
+def _warm_worker(job_id: str, key: str, archive: Any, payload: "RouteWarmIn") -> None:
+    def progress(msg: str, frac: float) -> None:
+        with _REGION_JOBS_LOCK:
+            job = _REGION_JOBS.get(job_id)
+            if job is not None:
+                job["message"], job["progress"] = msg, frac
+
+    try:
+        progress("按需建走廊图…", 0.2)
+        points = _warm_points(payload)
+        loop = _warm_loop(payload)
+        ok = archive.warm_graph(points, payload.mode, loop=loop)
+        with _REGION_JOBS_LOCK:
+            job = _REGION_JOBS.get(job_id)
+            if job is not None:
+                job.update({"state": "done" if ok else "failed",
+                            "message": "" if ok else "无本地 PBF，建不出路网图", "progress": 1.0})
+    except Exception as exc:  # noqa: BLE001
+        with _REGION_JOBS_LOCK:
+            job = _REGION_JOBS.get(job_id)
+            if job is not None:
+                job.update({"state": "failed", "message": f"建图失败: {exc}"})
+    finally:
+        with _WARM_LOCK:
+            _WARM_INFLIGHT.pop(key, None)
+
+
+@router.post("/planner/warm")
+def planner_warm(payload: RouteWarmIn, request: Request) -> dict[str, object]:
+    """异步预热走廊图（后台建图，不落盘）；秒回 job_id，前端轮询。"""
+    archive = _archive(request)
+    # 当前图已覆盖 → 直接就绪，不起后台任务（前端可立即规划）
+    loop = _warm_loop(payload)
+    points = _warm_points(payload)
+    if archive.graph_ready_for(points, loop=loop):
+        return {"ready": True}
+    key = _warm_key(payload)
+    with _WARM_LOCK:
+        jid = _WARM_INFLIGHT.get(key)
+        job = _REGION_JOBS.get(jid) if jid else None
+        if job is not None and job.get("state") == "running":
+            return {"job_id": jid, "deduped": True}
+        job_id = uuid.uuid4().hex[:12]
+        _REGION_JOBS[job_id] = {"state": "running", "message": "排队…", "progress": 0.0}
+        _WARM_INFLIGHT[key] = job_id
+    threading.Thread(target=_warm_worker, args=(job_id, key, archive, payload), daemon=True).start()
+    return {"job_id": job_id, "deduped": False}
+
+
+@router.get("/planner/warm/{job_id}")
+def planner_warm_status(job_id: str) -> dict[str, object]:
+    with _REGION_JOBS_LOCK:
+        job = _REGION_JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return {"state": job["state"], "message": job.get("message") or "", "progress": job.get("progress") or 0.0}
+
+
+@router.post("/planner/release")
+def planner_release(request: Request) -> dict[str, object]:
+    """释放进程内路网图（离开路书编辑器时调用，回收内存）。"""
+    _archive(request).release_routing_graph()
+    return {"ok": True}
+
+
 @router.post("/planner/route-slope")
 def plan_draft_route_slope(payload: RouteProfileIn, request: Request) -> dict[str, object]:
     """把路线拆成 ~120m 小段并给每段坡度%（用**本地** DEM，不走在线）。
@@ -570,7 +689,7 @@ def plan_draft_loop(payload: RouteLoopIn, request: Request) -> dict[str, object]
     return {"candidates": candidates}
 
 
-# ---- 切城市取数：ensure 区域产物（线程任务 + 轮询进度，PBF 优先、Overpass 降级） ----
+# ---- 切城市取数：确保底图瓦片就绪（后台任务 + 轮询进度；本地 PBF，不联网） ----
 _REGION_JOBS: dict[str, dict[str, Any]] = {}
 _REGION_JOBS_LOCK = threading.Lock()
 
@@ -587,7 +706,8 @@ def _region_job_worker(job_id: str, archive: Archive, city: dict[str, Any]) -> N
         progress("解析目标区域（Geofabrik 索引）…", 0.05)
         spec = build_spec(city)
         products = acquire_region(spec, archive.root, progress=progress)
-        archive.region_id = spec.city_id  # 切到该规划区域 → 后续 /planner 读 regions/<id>/pack.json
+        archive.region_id = spec.city_id  # 切到该规划区域（路网图下个请求按需重建）
+        archive.release_routing_graph()  # 旧区域的路网图作废，释放内存
         with _REGION_JOBS_LOCK:
             job = _REGION_JOBS.get(job_id)
             if job is not None:
@@ -595,7 +715,6 @@ def _region_job_worker(job_id: str, archive: Archive, city: dict[str, Any]) -> N
                     {
                         "state": "done",
                         "source": products.source,
-                        "pack_ready": bool(products.pack_path and products.pack_path.exists()),
                         "tiles_ready": bool(products.tiles_path),
                         "tiles_error": products.tiles_error,
                     }
@@ -614,10 +733,10 @@ def _region_job_worker(job_id: str, archive: Archive, city: dict[str, Any]) -> N
 
 @router.post("/regions/ensure")
 def region_ensure(payload: RegionEnsureIn, request: Request) -> dict[str, str]:
-    """切城市取数：确保该城市规划区域产物就绪（PBF 优先、Overpass 降级），异步任务 + 轮询进度。
+    """切城市取数：确保该区域的底图矢量瓦片就绪（本地 PBF），异步任务 + 轮询进度。
 
     解析与取数都在后台线程；POST 立即返回 job_id。完成后把 Archive.region_id 切到该区域，
-    后续 /planner 读 regions/<city>/pack.json。
+    后续 /planner 按需在内存建图（不落盘）。
     """
     city = payload.city.model_dump()
     if not (city.get("lat") and city.get("lng")):
@@ -642,7 +761,6 @@ def region_ensure_status(job_id: str, request: Request) -> dict[str, object]:
         "message": job.get("message") or "",
         "progress": job.get("progress") or 0.0,
         "source": job.get("source"),
-        "pack_ready": bool(job.get("pack_ready")),
         "tiles_ready": bool(job.get("tiles_ready")),
         "tiles_error": job.get("tiles_error"),
     }

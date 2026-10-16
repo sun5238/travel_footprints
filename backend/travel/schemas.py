@@ -174,6 +174,20 @@ class RouteProfileIn(BaseModel):
     line: dict[str, Any] | None = None
 
 
+class RouteWarmIn(BaseModel):
+    """异步预热走廊图：把本次规划要用的点传进来，后台建好路网图（不落盘）。
+
+    普通路线给 points；环线给 anchor(+waypoints/center)。
+    """
+
+    mode: Literal["driving", "cycling", "walking"] = "driving"
+    points: list[RoutePointIn] = []
+    anchor: RoutePointIn | None = None
+    waypoints: list[RoutePointIn] = []
+    center: RoutePointIn | None = None
+    max_perimeter_km: float = 160.0
+
+
 class RouteLoopIn(BaseModel):
     """无状态环线规划（环线模式）：锚点 + 可选环绕中心/途经点，不落库。
 

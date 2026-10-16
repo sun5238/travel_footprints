@@ -26,6 +26,7 @@ import {
   sliceLineByKm,
   smoothPathD,
   splitCandidatesByCommon,
+  starsToHtml,
   tilesCovered,
 } from "/logic_routebook.js";
 import { makeBaseStyle, LOCAL_VECTOR_LAYERS } from "/mapstyle.js";
@@ -306,12 +307,11 @@ createApp({
         try { st = await (await api(`/regions/ensure/${jobId}`)).json(); }
         catch (_e) { continue; }
         if (st.state === "done") {
-          const src = st.source === "overpass" ? "Overpass 路网" : "本地 PBF";
+          // 只备底图；路网图在规划时按需在内存构建（不预建、不落盘）。
           let extra = "";
           if (st.tiles_ready) extra = " · 底图就绪";
-          else if (st.tiles_error) extra = ` · 底图不可用`;
-          rbRegionStatus.value = `区域就绪（${src}）${extra}`;
-          if (st.pack_ready) toast(`区域数据就绪：${st.source === "overpass" ? "Overpass 在线路网" : "本地 PBF"}`);
+          else if (st.tiles_error) extra = " · 底图不可用";
+          rbRegionStatus.value = `区域就绪${extra}`;
           if (st.tiles_error) toast(st.tiles_error);
           // 选城市已把该城覆盖的格一次切齐 → 刷新覆盖并强刷可见瓦片
           await loadCoverage();
@@ -1024,6 +1024,21 @@ createApp({
           : "";
       return { svg, text: `全程 ${p.total_km} km · 爬升 ${ascent}${slopeTxt} · 难度 ${p.difficulty}` };
     });
+    // 骑行质量评分（随 /planner/profile 返回的 quality 对象）。
+    const rbQuality = computed(() => (rbElevProfile.value && rbElevProfile.value.quality) || null);
+    const rbStarsHtml = computed(() => {
+      const q = rbQuality.value;
+      if (!q || q.stars == null) return "";
+      return `<span class="rb-stars" title="综合 ${q.overall} / 5">${starsToHtml(q.stars)}</span>`;
+    });
+    // 分项小分芯片（维度名 + 分数），供面板渲染。
+    const rbQualityChips = computed(() => {
+      const q = rbQuality.value;
+      if (!q || !q.dimensions) return [];
+      return Object.keys(q.dimensions)
+        .filter((k) => q.dimensions[k].available)
+        .map((k) => ({ key: k, label: (q.labels && q.labels[k]) || k, score: q.dimensions[k].score }));
+    });
     // 爬坡单元列表（连续上升段）：点一行 → 地图高亮对应段。
     const rbClimbs = computed(() => (rbElevProfile.value && rbElevProfile.value.climbs) || []);
     const rbClimbHlIdx = ref(null); // 当前高亮的爬坡单元下标（null=无）
@@ -1074,6 +1089,37 @@ createApp({
         try { rbMap.fitBounds(bbox, { padding: 60, maxZoom: 15, duration: 400 }); } catch (_e) { /* 视角自适应失败忽略 */ }
       }
     }
+    // 异步预热后端路网图：把本次规划的点交给后端在后台建图（不落盘）。
+// 已就绪 → 立即返回；否则轮询到建好（期间状态行提示）。返回是否就绪。
+    async function warmRbRoute() {
+      const s = rbEditor.value;
+      const pts = (s.points || [])
+        .filter((p) => p.lat != null && p.lng != null)
+        .map((p) => ({ name: p.name || "", lat: p.lat, lng: p.lng, pos_kind: p.pos_kind || "exact" }));
+      if (!pts.length) return true;
+      const body = { mode: s.mode || "cycling", points: pts };
+      if (s.loopMode) { body.anchor = pts[0]; body.waypoints = pts.slice(1); }
+      let r;
+      try {
+        r = await (await api("/planner/warm", {
+          method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+        })).json();
+      } catch (_e) {
+        return true; // 预热端点不可用 → 让正常规划自行建图
+      }
+      if (r.ready) return true;
+      rbRegionStatus.value = "路网准备中…";
+      for (let i = 0; i < 180; i++) {
+        await new Promise((res) => setTimeout(res, 1000));
+        let st;
+        try { st = await (await api(`/planner/warm/${r.job_id}`)).json(); } catch (_e) { continue; }
+        if (st.state === "done") { rbRegionStatus.value = ""; return true; }
+        if (st.state === "failed") { rbRegionStatus.value = `路网预热失败：${st.message || ""}`; return false; }
+        rbRegionStatus.value = st.message || "路网准备中…";
+      }
+      return false;
+    }
+
     async function loadRbElevProfile() {
       // 草稿→提交：海拔基于**本地当前线**走无状态端点（草稿/已存在一致，不落库）。
       const s = rbEditor.value;
@@ -1083,6 +1129,7 @@ createApp({
         rbElevProfile.value = null;
         return;
       }
+      await warmRbRoute(); // 异步建图（未就绪则等后台建好），避免规划请求内同步阻塞
       try {
         rbElevProfile.value = await (await api("/planner/profile", {
           method: "POST",
@@ -1216,6 +1263,8 @@ createApp({
       rbCenterRevealed.value = false; // 离开编辑器 → 会话 latch 复位
       rbSet({ type: "clearOverride" }); // 本地草稿/覆盖线随离开丢弃
       removeRbMap();
+      // 释放后端进程内路网图（不落盘，离开即回收内存）
+      api("/planner/release", { method: "POST", keepalive: true }).catch(() => {});
       loadRbList();
     }
 
@@ -2672,6 +2721,8 @@ createApp({
 
     // 草稿→提交：页面刷新/关闭且编辑器有未保存修改时提示（浏览器原生对话框）。
     window.addEventListener("beforeunload", (e) => {
+      // 关页/刷新也释放后端路网图（sendBeacon 不阻塞卸载）
+      try { navigator.sendBeacon("/api/planner/release"); } catch (_e) { /* 忽略 */ }
       if (rbEditor.value.dirty) {
         e.preventDefault();
         e.returnValue = "";
@@ -2788,6 +2839,9 @@ createApp({
       rbElevProfile,
       loadRbElevProfile,
       elevSvgHtml,
+      rbQuality,
+      rbStarsHtml,
+      rbQualityChips,
       rbClimbs,
       rbClimbHlIdx,
       focusRbClimb,
@@ -3359,6 +3413,20 @@ createApp({
             <div style="flex:1 1 360px;min-width:300px">
               <div v-html="elevSvgHtml.svg"></div>
               <div class="rb-seg-totals muted" style="margin-top:6px">{{ elevSvgHtml.text }}</div>
+              <div v-if="rbQuality" style="margin-top:8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <span style="font-weight:600">骑行质量</span>
+                <span v-html="rbStarsHtml"></span>
+                <span class="muted" style="font-size:12px" v-if="rbQuality.overall != null">
+                  综合 {{ rbQuality.overall }} / 5 · 置信度 {{ Math.round(rbQuality.confidence * 100) }}%
+                </span>
+                <span v-for="chip in rbQualityChips" :key="chip.key" class="rb-qchip">
+                  {{ chip.label }} {{ chip.score }}
+                </span>
+              </div>
+              <div v-if="rbQuality && rbQuality.notes && rbQuality.notes.length"
+                   class="muted" style="margin-top:4px;font-size:12px">
+                {{ rbQuality.notes.join(' · ') }}
+              </div>
             </div>
             <div style="flex:0 1 340px;min-width:260px">
               <div v-if="rbClimbs.length" style="display:flex;flex-direction:column;gap:4px">

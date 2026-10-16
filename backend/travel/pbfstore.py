@@ -250,6 +250,43 @@ def find_for_bbox(root: Path | str, bbox: tuple[float, float, float, float] | No
     return None
 
 
+def list_intersecting(
+    root: Path | str,
+    bbox: tuple[float, float, float, float] | None,
+    slack_deg: float = 0.05,
+) -> list[Path]:
+    """所有 header bbox 与查询框**相交**的本地 PBF（大面积在前）。
+
+    比 ``find_for_bbox``（要求单块包含）宽——跨省走廊没有单块包含时会命中多块，
+    交给 osmium 合并。``slack_deg`` 给边界一点余量，避免"擦边"漏块。**离线，不联网。**
+    """
+    if bbox is None:
+        return []
+    s, w, n, e = (float(x) for x in bbox)
+    found: list[tuple[float, Path]] = []
+    for item in list_local(root):
+        b = item.get("bbox")
+        if not b:
+            continue
+        bs, bw, bn, be = (float(x) for x in b)
+        if bs <= n + slack_deg and bn >= s - slack_deg and bw <= e + slack_deg and be >= w - slack_deg:
+            found.append(((bn - bs) * (be - bw), Path(root) / item["rel_path"]))
+    found.sort(key=lambda t: -t[0])
+    return [p for _a, p in found]
+
+
+def covers(root: Path | str, bbox: tuple[float, float, float, float] | None) -> list[Path]:
+    """覆盖查询框所需的本地 PBF 集合。
+
+    单块包含 → 该块（同 ``find_for_bbox`` 语义）；否则返回**所有相交块**（跨省场景，
+    由 osmium 合并）；无覆盖 → ``[]``。**离线，不联网。**
+    """
+    one = find_for_bbox(root, bbox)
+    if one is not None:
+        return [one]
+    return list_intersecting(root, bbox)
+
+
 def delete(root: Path | str, rel_path: str) -> None:
     """删除数据根内单个 ``.pbf``；越界/非 PBF/不存在 → ``ValueError``。"""
     root_p = Path(root).resolve()

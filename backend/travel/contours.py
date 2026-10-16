@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import resolve_data_root
-from .routing import load_pack
+from . import pbfstore
 from .terrain import tile_range
 
 TERRAIN_ZOOM = 13  # 等高线用 detail 最高的 z13（~19m）
@@ -179,8 +179,8 @@ def _auto_levels(south: float, west: float, north: float, east: float, step: flo
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description="从 raw terrarium 瓦片提等高线 → contours.geojson")
     ap.add_argument("--data-root", default=None)
-    ap.add_argument("--region", default="chengdu")
-    ap.add_argument("--bbox", default=None, help="形如 s,w,n,e，覆盖 --region")
+    ap.add_argument("--bbox", default=None, help="范围 s,w,n,e（与 --pbf 二选一）")
+    ap.add_argument("--pbf", default=None, help="本地 OSM PBF，用其 header bbox 定范围")
     ap.add_argument("--levels", default=None, help="逗号分隔高程列表（默认 400..1300 步 50，自动裁到 DEM 范围）")
     ap.add_argument("--out", default=None, help="输出 GeoJSON（默认 <root>/tiles/contours.geojson）")
     args = ap.parse_args(argv)
@@ -188,16 +188,13 @@ def main(argv: list[str] | None = None) -> None:
     root = resolve_data_root(args.data_root)
     if args.bbox:
         south, west, north, east = (float(v) for v in args.bbox.split(","))
+    elif args.pbf:
+        bb = pbfstore.read_pbf_bbox(args.pbf)
+        if bb is None:
+            raise ValueError(f"读不出 PBF header bbox: {args.pbf}")
+        south, west, north, east = bb
     else:
-        pack = root / "regions" / args.region / "pack.json"
-        if not pack.exists():
-            pack = root / "routing" / "pack.json"
-        if not pack.exists():
-            raise ValueError(f"路网包不存在: {pack}")
-        graph = load_pack(pack)
-        lats = [c[0] for c in graph.nodes.values()]
-        lngs = [c[1] for c in graph.nodes.values()]
-        south, west, north, east = min(lats), min(lngs), max(lats), max(lngs)
+        raise ValueError("需要 --bbox 或 --pbf（用其 header bbox 定范围）")
     bbox = (south, west, north, east)
     print(f"    bbox(s,w,n,e): {south:.4f}, {west:.4f}, {north:.4f}, {east:.4f}")
 

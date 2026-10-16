@@ -60,7 +60,7 @@ def test_alternate_routes_override_refused(archive_with_graph: Archive):
 
 def test_alternate_routes_no_graph_fails(archive: Archive):
     book = archive.create_routebook("x", points=[S, E])
-    with pytest.raises(ValueError, match="未配置路网图"):
+    with pytest.raises(ValueError, match="无可用路网图"):
         archive.alternate_routes(book["id"])
 
 
@@ -116,4 +116,4 @@ def test_alternatives_api_no_graph_400(client):
     book = client.post("/api/routebooks", json={"name": "x", "points": [S, E]}).json()
     r = client.post(f"/api/routebooks/{book['id']}/alternatives")
     assert r.status_code == 400
-    assert "未配置路网图" in r.json()["detail"]
+    assert "无可用路网图" in r.json()["detail"]

@@ -1,16 +1,21 @@
-"""PBF→区域路网包构建工具（M4 路书 Pi，ADR-0008）。
+"""OSM PBF → 内存 RoutingGraph（路网图构建）。
 
-构建时可选在线：用户先自取 OSM PBF extract（Geofabrik / BBBike，免费无账号），
-再在本地用本工具构建成区域路网包（JSON）。pyrosm 是**构建时**依赖，本模块惰性
-导入——不装 pyrosm 时运行时完全不受影响（store 惰性加载包）。
+运行期在**子进程**里调用（见 ``build_graph_subprocess`` + ``graphbuild_worker``）：
+osmium 按 bbox 裁 → pyrosm 抽 highway → 组装成 CSR 数组图。pyrosm 是**构建时**依赖，
+本模块惰性导入——不装 pyrosm 时仅建图受影响，其余运行期不受影响。
+
+（不再有"区域路网包 JSON / 落盘"：图只活在进程内，见 memory `routing-graph-inmemory-csr`。）
 """
 
 from __future__ import annotations
 
+import json
+import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
-from .routing import RouteEdge, RoutingGraph, haversine_km, save_pack
+from . import osmium_tool
+from .routing import RouteEdge, RoutingGraph, haversine_km
 
 # OSM highway 标签 → 路由类别（与 routing._BASE_WEIGHT 对齐）。
 # 取值清单以 OSM Carto 线型图例为准（https://wiki.openstreetmap.org/wiki/OpenStreetMap_Carto/Lines）
@@ -63,116 +68,303 @@ def classify_highway(tag: str | None) -> str | None:
     return _HIGHWAY_TO_CATEGORY.get(tag)
 
 
-def _line_distance_m(geometry: Any) -> float | None:
-    """取线几何首尾点的大圆距离作边里程（区域尺度够用）。"""
+# 路面 OSM 取值 → 质量码（越大越好）。见 quality 维度②。
+_SURFACE_GOOD = {"asphalt", "concrete", "paved", "chipseal", "metal"}
+_SURFACE_MID = {"paving_stones", "concrete:plates", "concrete:lanes", "sett",
+                "bricks", "wood", "unhewn_cobblestone"}
+_SURFACE_LOW = {"compacted", "fine_gravel", "gravel", "pebblestone"}
+_SURFACE_RAW = {"ground", "dirt", "earth", "mud", "sand", "grass", "unpaved",
+                "soil", "clay", "grass_paver"}
+_SMOOTH_BAD = {"bad", "horrible", "very_horrible", "impassable"}
+
+# 建边循环里要取的 OSM 标签列（tags_to_keep 与之对齐）。
+_EDGE_TAG_COLUMNS = (
+    "oneway", "surface", "smoothness", "tracktype", "width", "maxspeed", "lit",
+    "lanes", "sidewalk", "segregated", "bicycle", "foot", "access", "motor_vehicle",
+    "bicycle_road", "bridge", "tunnel", "junction", "service", "path", "cycleway",
+)
+# safety_code 只需要这几个（建 tags dict 时只取这些，减少每行开销）。
+_SAFETY_KEYS = ("cycleway", "bicycle_road", "segregated", "bicycle", "lit", "sidewalk", "maxspeed")
+
+
+def _norm_tag(v: Any) -> str | None:
+    """OSM 标签值 → 小写去空白串；空/NaN/None → None。"""
+    if v is None:
+        return None
+    if isinstance(v, float) and v != v:  # NaN
+        return None
+    s = str(v).strip().lower()
+    return s or None
+
+
+def _maxspeed_kmh(v: Any) -> float | None:
+    """``maxspeed`` → km/h 数值（''/None/none → None；'walk' → 30；取前导数字）。"""
+    s = _norm_tag(v)
+    if not s:
+        return None
+    if s == "walk":
+        return 30.0
+    num = ""
+    for ch in s:
+        if ch.isdigit() or ch == ".":
+            num += ch
+        else:
+            break
     try:
-        coords = list(geometry.coords)
-        if len(coords) < 2:
-            return None
-        (lng1, lat1) = coords[0]
-        (lng2, lat2) = coords[-1]
-        return round(haversine_km(lat1, lng1, lat2, lng2) * 1000.0, 1)
-    except (AttributeError, TypeError, ValueError):
+        return float(num) if num else None
+    except ValueError:
         return None
 
 
-def pbf_to_graph(pbf_path: Path, bbox: tuple[float, float, float, float] | None = None) -> RoutingGraph:
-    """读 OSM PBF → RoutingGraph。pyrosm 未装时给出清晰指引。
+def surface_code(surface: Any, smoothness: Any, tracktype: Any) -> int:
+    """路面质量码（0=未知，越大越好）。
 
-    ``bbox=(minlon, minlat, maxlon, maxlat)`` 可限制只取该框内路网（例如从省级
-    PBF 里只建成都 area，省得 osmium 先裁剪）。
+    surface 优先：asphalt/concrete/paved…=5；paving_stones/sett…=4；
+    compacted/gravel…=3；ground/dirt/grass…=2。无 surface 时退 tracktype：
+    grade1=3 / grade2-3=2 / grade4-5=1。smoothness 恶劣值下压（bad 族 clamp≤1、
+    very_bad clamp≤2、fair 把 5 压到 4）。
     """
+    surface = _norm_tag(surface)
+    smoothness = _norm_tag(smoothness)
+    tracktype = _norm_tag(tracktype)
+    code = 0
+    if surface in _SURFACE_GOOD:
+        code = 5
+    elif surface in _SURFACE_MID:
+        code = 4
+    elif surface in _SURFACE_LOW:
+        code = 3
+    elif surface in _SURFACE_RAW:
+        code = 2
+    if code == 0 and tracktype:
+        if tracktype == "grade1":
+            code = 3
+        elif tracktype in ("grade2", "grade3"):
+            code = 2
+        elif tracktype in ("grade4", "grade5"):
+            code = 1
+    if smoothness in _SMOOTH_BAD:
+        code = min(code, 1) if code else 1
+    elif smoothness == "very_bad":
+        code = min(code, 2) if code else 2
+    elif smoothness == "fair" and code == 5:
+        code = 4
+    return code
+
+
+def safety_code(category: str, tags: Mapping[str, Any]) -> int:
+    """路权与安全码（0=未知，越大越好）。任何可路由类别都有码 → 新包维度①永不缺。
+
+    5：cycleway / bicycle_road=yes / segregated=yes / cycleway=track；
+    4：cycleway=lane 族，或 residential+maxspeed≤30，或 path/footway+bicycle=designated/yes；
+    3：residential/service，或 tertiary+lit/sidewalk；
+    2：secondary/tertiary；1：primary/trunk/motorway。
+    """
+    if not category:
+        return 0
+    get = lambda k: _norm_tag(tags.get(k))  # noqa: E731
+    cyc = get("cycleway")
+    if (category == "cycleway"
+            or get("bicycle_road") == "yes"
+            or get("segregated") == "yes"
+            or cyc in ("track", "opposite_track")):
+        return 5
+    ms = _maxspeed_kmh(tags.get("maxspeed"))
+    if (cyc in ("lane", "opposite_lane", "shared_lane")
+            or (category == "residential" and ms is not None and ms <= 30)
+            or (category in ("path", "footway") and get("bicycle") in ("designated", "yes"))):
+        return 4
+    if (category in ("residential", "service")
+            or (category == "tertiary" and (get("lit") == "yes" or get("sidewalk") is not None))):
+        return 3
+    if category in ("secondary", "tertiary"):
+        return 2
+    if category in ("primary", "trunk", "motorway"):
+        return 1
+    return 3
+
+
+def pbf_to_graph(pbf_path: Path, bbox: tuple[float, float, float, float] | None = None) -> RoutingGraph:
+    """读**单个** OSM PBF → RoutingGraph（``pbf_to_graph_multi`` 的 1 元特例）。
+
+    ``bbox=(minlon, minlat, maxlon, maxlat)``（pyrosm 口径）限制只取该框内路网。
+    """
+    return pbf_to_graph_multi([Path(pbf_path)], bbox=bbox)
+
+
+def pbf_to_graph_multi(
+    pbfs: list[Path],
+    bbox: tuple[float, float, float, float] | None = None,
+    *,
+    workdir: Path | None = None,
+) -> RoutingGraph:
+    """读**一个或多个** OSM PBF → **一张无缝单图**。
+
+    ``bbox`` 为 pyrosm 口径 ``(minlon, minlat, maxlon, maxlat)``。
+
+    多 PBF（跨省走廊）：先各自按 bbox ``osmium extract --strategy=complete_ways`` 裁剪，
+    再 ``osmium merge`` 成一份 → 建单图（PBF 级归并，无接缝）。缺 osmium 或跨块未给
+    bbox → ``ValueError``。单 PBF：有 osmium 时也先裁（让 pyrosm 只读小文件，提速）。
+
+    提速要点：``keep_metadata=False`` 去时间戳三列；``tags_to_keep`` 只要用到的列；
+    ``custom_filter`` 在解析期只留映射的 highway 取值——**必须显式 ``filter_type="keep"``**
+    （本仓 pyrosm 里纯 dict 过滤默认 ``exclude``，不加会保留反选、静默毁图）。
+    """
+    paths = [Path(p) for p in pbfs]
+    if not paths:
+        raise ValueError("无 PBF 可建图")
+    read_path = paths[0]
+    py_bbox = bbox
+    if len(paths) > 1 or (bbox is not None and osmium_tool.available()):
+        if bbox is None:
+            raise ValueError("多 PBF 建图必须给 bbox")
+        if not osmium_tool.available():
+            raise ValueError(
+                "跨多个 PBF 建图需要 osmium（osmium-tool）：brew install osmium-tool"
+            )
+        wd = workdir or (Path(tempfile.gettempdir()) / "tf_osmium")
+        wd.mkdir(parents=True, exist_ok=True)
+        swne = (bbox[1], bbox[0], bbox[3], bbox[2])  # pyrosm 口径 → (s,w,n,e)
+        clipped = [
+            osmium_tool.extract(p, wd / f"clip_{i}.osm.pbf", swne) for i, p in enumerate(paths)
+        ]
+        read_path = clipped[0] if len(clipped) == 1 else osmium_tool.merge(clipped, wd / "merged.osm.pbf")
+        py_bbox = None  # 已按 bbox 裁好，无需 pyrosm 再过滤
+    return _osm_to_graph(read_path, py_bbox)
+
+
+def build_graph_subprocess(
+    pbfs: list[Path],
+    bbox: tuple[float, float, float, float] | None,
+    workdir: Path | None = None,
+) -> RoutingGraph:
+    """在**子进程**里建图 → 写二进制 → 父进程读回（隔离 pandas/pyrosm 的内存峰值）。
+
+    子进程退出即把建图峰值归还 OS；父进程只加载 CSR 数组（~百 MB）。
+    失败抛 ``RuntimeError``（调用方按"建不出"处理）。
+    """
+    import os
+    import shutil
+    import subprocess
+    import sys
+
+    from .routing import load_graph_binary
+
+    tmp = Path(tempfile.mkdtemp(prefix="tf_graph_"))
+    out = tmp / "graph.bin"
+    spec_path = tmp / "spec.json"
+    spec_path.write_text(
+        json.dumps({
+            "pbfs": [str(p) for p in pbfs],
+            "bbox": list(bbox) if bbox else None,
+            "workdir": str(workdir) if workdir else None,
+            "out": str(out),
+        }),
+        encoding="utf-8",
+    )
+    pkg_parent = str(Path(__file__).resolve().parents[1])  # backend/
+    env = dict(os.environ)
+    env["PYTHONPATH"] = pkg_parent + os.pathsep + env.get("PYTHONPATH", "")
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "travel.graphbuild_worker", str(spec_path)],
+            capture_output=True, text=True, env=env, timeout=1800,
+        )
+        if proc.returncode != 0 or not out.exists():
+            raise RuntimeError(f"建图子进程失败：{(proc.stderr or '').strip()[-400:]}")
+        return load_graph_binary(out)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("建图子进程超时") from exc
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _osm_to_graph(pbf_path: Path, bbox: tuple[float, float, float, float] | None) -> RoutingGraph:
+    """pyrosm 读一个 PBF（可选 bbox）→ RoutingGraph。"""
     try:
         import pyrosm  # type: ignore[import-not-found]  # noqa: F401  (构建时依赖，惰性导入)
     except ImportError as exc:
         raise ValueError(
             "构建路网包需要 pyrosm（构建时依赖）："
-            "./scripts/build-routing-pack.sh 会自动安装；"
-            "或 pip install --target .pylibs -r backend/requirements-build.txt"
+            "pip install --target .pylibs -r backend/requirements-build.txt"
         ) from exc
 
-    osm = pyrosm.OSM(str(pbf_path), bounding_box=list(bbox) if bbox else None)
+    osm = pyrosm.OSM(
+        str(pbf_path),
+        bounding_box=list(bbox) if bbox else None,
+        keep_metadata=False,
+    )
     # pyrosm 0.13+ 删除了 get_nodes()，get_network 改为需 network_type 参数；
-    # get_network("walking", nodes=True) 返回 (node_gdf, edges)，把每条 way 切成
-    # 逐段边并附 OSM 原生 node id（u/v 列），node_gdf 带 id/lat/lon —— 这正是
-    # 建图所需的真实拓扑（旧无参 get_network 返回 way-level MultiLineString 无 u/v）。
-    # network_type="all" 取**全部** ways（含 highway=cycleway 独立骑行道——"walking" 会漏掉
-    # 它，导致绿道/骑行道整类缺失，是"规划不走绿道"的根因）；运行时再按 mode 过滤。
-    # 与 walking 一样是双向图（pyrosm 对 all 亦 force_bidirectional）。
-    nodes_df, net = osm.get_network("all", nodes=True)
+    # get_network(nodes=True) 返回 (node_gdf, edges)，把每条 way 切成逐段边并附
+    # OSM 原生 node id（u/v 列），node_gdf 带 id/lat/lon —— 这正是建图所需的真实
+    # 拓扑。network_type="all" 取**全部** ways（含 highway=cycleway 独立骑行道——
+    # "walking" 会漏掉它，导致绿道/骑行道整类缺失）；运行时再按 mode 过滤。
+    nodes_df, net = osm.get_network(
+        "all",
+        nodes=True,
+        tags_to_keep=list(_EDGE_TAG_COLUMNS) + ["highway"],
+        custom_filter={"highway": list(_HIGHWAY_TO_CATEGORY)},
+        filter_type="keep",
+    )
+    return _graph_from_frames(nodes_df, net)
+
+
+def _graph_from_frames(nodes_df: Any, net: Any) -> RoutingGraph:
+    """把 pyrosm 的 (节点帧, 边帧) 组装成 RoutingGraph。
+
+    用 ``.tolist()`` 取列再 zip 循环，替代 pandas ``iterrows``（每行构造 Series 的开销
+    是建图的主要瓶颈）；边里程取 u/v 端点节点坐标的大圆距离（逐段边=首尾点，等价原几何口径）。
+    """
+    graph = RoutingGraph()
+    if nodes_df is None or net is None:
+        return graph
 
     try:
-        node_map: dict[int, tuple[float, float]] = {}
-        for _, row in nodes_df.iterrows():
-            node_map[int(row["id"])] = (float(row["lat"]), float(row["lon"]))
+        ids = nodes_df["id"].tolist()
+        lats = nodes_df["lat"].tolist()
+        lons = nodes_df["lon"].tolist()
     except (KeyError, TypeError) as exc:
         raise ValueError("PBF 节点表缺少 id/lat/lon 列") from exc
 
-    graph = RoutingGraph()
-    for node_id, (lat, lng) in node_map.items():
-        graph.add_node(node_id, lat, lng)
+    for nid, lat, lng in zip(ids, lats, lons):
+        graph.add_node(int(nid), float(lat), float(lng))
+    nodes = graph.nodes  # 只读外观（别名便于下方 .get）
 
     required = {"u", "v", "highway"}
     missing = required - set(net.columns)
     if missing:
         raise ValueError(f"PBF 网络表缺少列: {sorted(missing)}")
 
-    for _, row in net.iterrows():
-        category = classify_highway(row.get("highway"))
-        if category is None:
+    n = len(net)
+    u_list = net["u"].tolist()
+    v_list = net["v"].tolist()
+    cat_list = net["highway"].map(_HIGHWAY_TO_CATEGORY).tolist()
+    cols = {c: (net[c].tolist() if c in net.columns else [None] * n) for c in _EDGE_TAG_COLUMNS}
+    safe_cols = [(c, cols[c]) for c in _SAFETY_KEYS]
+    surf_col, smooth_col, track_col = cols["surface"], cols["smoothness"], cols["tracktype"]
+    one_col = cols["oneway"]
+
+    for k in range(n):
+        category = cat_list[k]
+        if not isinstance(category, str):  # 未映射 → NaN/None
             continue
-        distance_m = _line_distance_m(row.get("geometry"))
-        if distance_m is None:
+        a = int(u_list[k])
+        b = int(v_list[k])
+        na = nodes.get(a)
+        nb = nodes.get(b)
+        if na is None or nb is None:
             continue
-        a = int(row["u"])
-        b = int(row["v"])
-        if a not in graph.nodes or b not in graph.nodes:
-            continue
-        oneway = row.get("oneway")
-        oneway_str = str(oneway).strip().lower() if oneway is not None else ""
-        if oneway_str in _ONE_WAY_REVERSE:
-            graph.add_edge(b, RouteEdge(a, distance_m, category))
-        elif oneway_str in _ONE_WAY_FORWARD:
-            graph.add_edge(a, RouteEdge(b, distance_m, category))
+        distance_m = round(haversine_km(na[0], na[1], nb[0], nb[1]) * 1000.0, 1)
+        tags = {c: lst[k] for c, lst in safe_cols}
+        sc = surface_code(surf_col[k], smooth_col[k], track_col[k])
+        sf = safety_code(category, tags)
+        oneway = _norm_tag(one_col[k])
+        if oneway in _ONE_WAY_REVERSE:
+            graph.add_edge(b, RouteEdge(a, distance_m, category, sc, sf))
+        elif oneway in _ONE_WAY_FORWARD:
+            graph.add_edge(a, RouteEdge(b, distance_m, category, sc, sf))
         else:
-            graph.add_edge(a, RouteEdge(b, distance_m, category))
-            graph.add_edge(b, RouteEdge(a, distance_m, category))
+            graph.add_edge(a, RouteEdge(b, distance_m, category, sc, sf))
+            graph.add_edge(b, RouteEdge(a, distance_m, category, sc, sf))
+    graph.finalize()
     return graph
-
-
-def main(argv: list[str] | None = None) -> None:
-    import argparse
-
-    ap = argparse.ArgumentParser(description="构建区域路网包（OSM PBF → JSON 包）")
-    ap.add_argument("--pbf", required=True, help="OSM PBF extract 路径（Geofabrik/BBBike）")
-    ap.add_argument(
-        "--out",
-        default="routing/pack.json",
-        help="输出区域路网包路径（默认 routing/pack.json，放数据根下）",
-    )
-    ap.add_argument(
-        "--bbox",
-        default=None,
-        help="可选 只取该框内路网（minlon,minlat,maxlon,maxlat，逗号分隔）——"
-        "如从四川省级 PBF 只建成都，省得 osmium 裁剪",
-    )
-    args = ap.parse_args(argv)
-
-    bbox = (
-        tuple(float(x) for x in args.bbox.split(","))
-        if args.bbox
-        else None
-    )
-    if bbox is not None and len(bbox) != 4:
-        raise SystemExit("--bbox 需 4 个数：minlon,minlat,maxlon,maxlat")
-
-    graph = pbf_to_graph(Path(args.pbf), bbox=bbox)
-    out = save_pack(graph, Path(args.out))
-    print(
-        f"区域路网包写出: {out}  节点 {len(graph.nodes)}，边 "
-        f"{sum(len(es) for es in graph.adj.values())}"
-    )
-
-
-if __name__ == "__main__":
-    main()

@@ -910,3 +910,13 @@ export function bboxOfLine(coords) {
   if (!Number.isFinite(s)) return null;
   return [s, w, n, e];
 }
+
+// 质量评分星级：n(1..5) → 实心/空心星串；非数 → ""。
+// 越高越推荐，实心星从左往右填。纯函数，供 app.js 与测试复用。
+export function starsToHtml(n) {
+  if (n === null || n === undefined || n === "") return "";
+  const k = Math.round(Number(n));
+  if (!Number.isFinite(k)) return "";
+  const full = Math.max(0, Math.min(5, k));
+  return "★".repeat(full) + "☆".repeat(5 - full);
+}

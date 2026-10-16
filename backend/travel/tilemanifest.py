@@ -1,6 +1,6 @@
 """区域底图 manifest：持久低档存档清单 ``regions/index.json`` 的读写。
 
-仿 ``routing.save_pack``/``load_pack`` 的「读写分离」：写函数返回 ``Path``、读函数损坏时
+「读写分离」：写函数返回 ``Path``、读函数损坏时
 返回 ``[]``（不抛，让底图优雅降级）。写走 ``tmp`` + ``os.replace`` 原子替换——路由器/并集
 读到的永远是完整 JSON，绝不读到半成品。
 

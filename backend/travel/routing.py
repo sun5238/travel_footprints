@@ -10,9 +10,11 @@ from __future__ import annotations
 import heapq
 import json
 import math
+import struct
+from array import array
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 # 类别基础系数（权重 = 距离km × 系数；系数越小越偏好）。
 # None = 该模式禁行此类路（高速/主干道对骑行/徒步）。
@@ -166,13 +168,40 @@ _HEUR_SPEED = {
 }
 
 
-def _coord_index(graph: "RoutingGraph") -> dict[tuple[float, float], int]:
-    """(lat,lng) → 节点 id 索引（懒建缓存）。路线折线由节点坐标拼成，故可反查。"""
+class _CoordLookup:
+    """(lat,lng) → 节点 id 反查（**复用吸附网格**，不再单独建一份大字典）。
+
+    路线折线坐标就是节点坐标（浮点按位相等），故在坐标所在格里做精确匹配即可。
+    多节点同坐标时返回先插入者（与原 setdefault 语义一致）。
+    """
+
+    __slots__ = ("_g",)
+
+    def __init__(self, g: "RoutingGraph") -> None:
+        self._g = g
+
+    def get(self, key: tuple[float, float], default: Any = None) -> Any:
+        lat, lng = key
+        g = self._g
+        grid = _snap_grid(g)
+        cell = _SNAP_GRID_DEG
+        for i in grid.get((int(lng // cell), int(lat // cell)), ()):
+            if g._lat[i] == lat and g._lng[i] == lng:
+                return g._ids[i]
+        return default
+
+    def __getitem__(self, key: tuple[float, float]) -> int:
+        v = self.get(key, None)
+        if v is None:
+            raise KeyError(key)
+        return v
+
+
+def _coord_index(graph: "RoutingGraph") -> _CoordLookup:
+    """坐标反查器（懒建缓存；底层用吸附网格，零额外字典）。"""
     idx = getattr(graph, "_coord_index", None)
     if idx is None:
-        idx = {}
-        for nid, key in graph.nodes.items():
-            idx.setdefault(key, nid)
+        idx = _CoordLookup(graph)
         graph._coord_index = idx  # type: ignore[attr-defined]
     return idx
 
@@ -220,47 +249,208 @@ def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     return 2 * r * math.asin(math.sqrt(a))
 
 
-@dataclass
+@dataclass(slots=True)
 class RouteEdge:
-    """一条有向边；无向路线建模为 A→B、B→A 两条。"""
+    """一条有向边；无向路线建模为 A→B、B→A 两条。
+
+    ``surface`` / ``safety`` 是**评分用**的紧凑码（0=未知，1..5 越大越好），
+    不参与路由权重——路由仍只看 ``category``（见 ``_edge_cost``）。
+    """
 
     target: int
     distance_m: float
     category: str
+    surface: int = 0  # 路面质量码（0=未知；越大越好）
+    safety: int = 0   # 路权与安全码（0=未知；越大越好）
+
+
+# 边类别 → 紧凑整数码（CSR 数组里存码，省内存；读回时还原成 str）。
+_CAT_CODE: dict[str, int] = {
+    "motorway": 1, "trunk": 2, "primary": 3, "secondary": 4, "tertiary": 5,
+    "residential": 6, "service": 7, "cycleway": 8, "path": 9, "track": 10, "footway": 11,
+}
+_CODE_CAT: dict[int, str] = {v: k for k, v in _CAT_CODE.items()}
+
+
+def graph_bbox(graph: "RoutingGraph") -> tuple[float, float, float, float]:
+    """图的覆盖框 ``(south, west, north, east)``（按并列数组直接算，懒算+缓存）。"""
+    bb = getattr(graph, "_bbox", None)
+    if bb is None:
+        lat, lng = graph._lat, graph._lng
+        bb = (min(lat), min(lng), max(lat), max(lng)) if lat else (0.0, 0.0, 0.0, 0.0)
+        graph._bbox = bb  # type: ignore[attr-defined]
+    return bb
+
+
+class _NodeView:
+    """``graph.nodes`` 的 Mapping 外观：OSM id → (lat, lng)。"""
+
+    __slots__ = ("_g",)
+
+    def __init__(self, g: "RoutingGraph") -> None:
+        self._g = g
+
+    def __getitem__(self, nid: int) -> tuple[float, float]:
+        i = self._g._id2idx[nid]
+        return (self._g._lat[i], self._g._lng[i])
+
+    def get(self, nid: int, default: Any = None) -> Any:
+        i = self._g._id2idx.get(nid)
+        return default if i is None else (self._g._lat[i], self._g._lng[i])
+
+    def __contains__(self, nid: object) -> bool:
+        return nid in self._g._id2idx
+
+    def __len__(self) -> int:
+        return len(self._g._id2idx)
+
+    def __iter__(self):
+        return iter(self._g._id2idx)
+
+    def keys(self):
+        return self._g._id2idx.keys()
+
+    def items(self):
+        g = self._g
+        for nid, i in g._id2idx.items():
+            yield nid, (g._lat[i], g._lng[i])
+
+    def values(self):
+        g = self._g
+        for i in range(len(g._lat)):
+            yield (g._lat[i], g._lng[i])
+
+
+class _EdgeSeq:
+    """某节点的出边序列（CSR 区间）；迭代**按需**构造 ``RouteEdge``（不常驻内存）。"""
+
+    __slots__ = ("_g", "_s", "_e")
+
+    def __init__(self, g: "RoutingGraph", s: int, e: int) -> None:
+        self._g, self._s, self._e = g, s, e
+
+    def __len__(self) -> int:
+        return self._e - self._s
+
+    def __iter__(self):
+        g = self._g
+        ids, tgt, dist, cat, surf, safe = g._ids, g._tgt, g._dist, g._cat, g._surf, g._safe
+        for k in range(self._s, self._e):
+            yield RouteEdge(ids[tgt[k]], dist[k], _CODE_CAT[cat[k]], surf[k], safe[k])
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return [self[j] for j in range(*i.indices(len(self)))]
+        k = self._s + i
+        if i < 0:
+            k = self._e + i
+        if k < self._s or k >= self._e:
+            raise IndexError(i)
+        g = self._g
+        return RouteEdge(g._ids[g._tgt[k]], g._dist[k], _CODE_CAT[g._cat[k]], g._surf[k], g._safe[k])
+
+
+class _AdjView:
+    """``graph.adj`` 的 Mapping 外观：OSM id → :class:`_EdgeSeq`。"""
+
+    __slots__ = ("_g",)
+
+    def __init__(self, g: "RoutingGraph") -> None:
+        self._g = g
+
+    def __getitem__(self, nid: int) -> _EdgeSeq:
+        g = self._g
+        g.finalize()  # 幂等：首次读取前把构建期桶压成 CSR
+        i = g._id2idx.get(nid)
+        if i is None:
+            raise KeyError(nid)
+        return _EdgeSeq(g, g._off[i], g._off[i + 1])
+
+    def get(self, nid: int, default: Any = None) -> Any:
+        g = self._g
+        g.finalize()
+        i = g._id2idx.get(nid)
+        return default if i is None else _EdgeSeq(g, g._off[i], g._off[i + 1])
+
+    def __contains__(self, nid: object) -> bool:
+        return nid in self._g._id2idx
+
+    def __len__(self) -> int:
+        return len(self._g._id2idx)
+
+    def items(self):
+        g = self._g
+        g.finalize()
+        for nid, i in g._id2idx.items():
+            yield nid, _EdgeSeq(g, g._off[i], g._off[i + 1])
+
+    def values(self):
+        g = self._g
+        g.finalize()
+        for i in range(len(g._off) - 1):
+            yield _EdgeSeq(g, g._off[i], g._off[i + 1])
 
 
 class RoutingGraph:
-    """轻量路网图（运行时契约；真实图来自区域路网包构建工具，见 ADR-0008）。"""
+    """路网图（**CSR 并列数组**存储；百万节点级下图内存约为 dict-of-list 的 1/4）。
+
+    节点：``_id2idx``（OSM id→紧凑下标）+ ``_ids``/``_lat``/``_lng``（并列数组）。
+    边：``_tgt/_dist/_cat/_surf/_safe``（并列数组）+ ``_off``（每节点边区间，长度 n+1）。
+
+    构建：``add_node`` / ``add_edge`` 追加到构建期桶 → 末尾 **``finalize()``** 压成 CSR。
+    读取：``nodes`` / ``adj`` 是 Mapping 外观（与原 dict 姿势兼容）。
+    """
 
     def __init__(self) -> None:
-        self.nodes: dict[int, tuple[float, float]] = {}
-        self.adj: dict[int, list[RouteEdge]] = {}
+        self._id2idx: dict[int, int] = {}
+        self._ids = array("q")   # 节点 OSM id（紧凑下标 → id）
+        self._lat = array("d")
+        self._lng = array("d")
+        self._tgt = array("i")   # 边：目标**下标**（非 id，省内存）
+        self._dist = array("f")
+        self._cat = array("b")
+        self._surf = array("b")
+        self._safe = array("b")
+        self._off = array("i", [0])
+        self._buckets: list[list[tuple[int, float, int, int, int]]] | None = []  # 构建期临时
+        self.nodes = _NodeView(self)
+        self.adj = _AdjView(self)
 
     def add_node(self, nid: int, lat: float, lng: float) -> None:
-        self.nodes[nid] = (lat, lng)
-        self.adj.setdefault(nid, [])
+        i = len(self._ids)
+        self._id2idx[nid] = i
+        self._ids.append(nid)
+        self._lat.append(lat)
+        self._lng.append(lng)
+        assert self._buckets is not None
+        self._buckets.append([])
 
     def add_edge(self, frm: int, edge: RouteEdge) -> None:
-        self.adj.setdefault(frm, []).append(edge)
+        if self._buckets is None:
+            raise RuntimeError("图已 finalize，不能再加边")
+        fi = self._id2idx.get(frm)
+        ti = self._id2idx.get(edge.target)
+        if fi is None or ti is None:
+            return
+        self._buckets[fi].append(
+            (ti, edge.distance_m, _CAT_CODE[edge.category], edge.surface, edge.safety)
+        )
 
-    def to_pack(self) -> dict[str, Any]:
-        """序列化为紧凑 JSON 结构（区域路网包）。"""
-        nodes = [[nid, lat, lng] for nid, (lat, lng) in self.nodes.items()]
-        edges = [
-            [frm, e.target, e.distance_m, e.category]
-            for frm, es in self.adj.items()
-            for e in es
-        ]
-        return {"nodes": nodes, "edges": edges}
-
-    @classmethod
-    def from_pack(cls, data: dict[str, Any]) -> "RoutingGraph":
-        g = cls()
-        for nid, lat, lng in data["nodes"]:
-            g.add_node(int(nid), float(lat), float(lng))
-        for frm, target, distance_m, category in data["edges"]:
-            g.add_edge(int(frm), RouteEdge(int(target), float(distance_m), str(category)))
-        return g
+    def finalize(self) -> None:
+        """把构建期桶压成 CSR 并列数组，并释放桶（幂等）。"""
+        if self._buckets is None:
+            return
+        tgt = array("i"); dist = array("f")
+        cat = array("b"); surf = array("b"); safe = array("b")
+        off = array("i", [0])
+        total = 0
+        for b in self._buckets:
+            for t, d, c, s, sf in b:
+                tgt.append(t); dist.append(d); cat.append(c); surf.append(s); safe.append(sf)
+            total += len(b)
+            off.append(total)
+        self._tgt, self._dist, self._cat, self._surf, self._safe, self._off = tgt, dist, cat, surf, safe, off
+        self._buckets = None
 
 
 def _edge_cost(
@@ -346,6 +536,60 @@ def _root_of(parent: dict[int, int], nid: int) -> int:
     return r
 
 
+# 吸附用的均匀网格：0.005°≈550m@30°N；向外最多扩 _SNAP_MAX_RING 圈找候选，
+# 避免每次吸附都排序全图节点（百万节点 × 每段 × 每请求，原实现是 O(N log N)）。
+_SNAP_GRID_DEG = 0.005
+_SNAP_MAX_RING = 4
+
+
+def _snap_grid(graph: RoutingGraph) -> dict[tuple[int, int], list[int]]:
+    """按节点坐标建均匀网格索引（懒建+缓存）：格 → 节点下标列表。"""
+    grid = getattr(graph, "_snap_grid", None)
+    if grid is not None:
+        return grid
+    grid = {}
+    cell = _SNAP_GRID_DEG
+    lat_arr, lng_arr = graph._lat, graph._lng
+    for i in range(len(lat_arr)):
+        grid.setdefault((int(lng_arr[i] // cell), int(lat_arr[i] // cell)), []).append(i)
+    graph._snap_grid = grid  # type: ignore[attr-defined]
+    return grid
+
+
+def _snap_candidates(graph: RoutingGraph, lat: float, lng: float) -> list[tuple[float, int]]:
+    """最近的若干节点 ``[(dist_km, nid), ...]``（按距离升序）。
+
+    以查询点为心、逐圈扩格收集候选；够 ``_SNAP_CANDIDATES`` 个即停。远处（图外）
+    无格命中时退回全量扫描兜底。返回**全部**候选（供 mode 分量逻辑在全窗口内选）。
+    """
+    grid = _snap_grid(graph)
+    cell = _SNAP_GRID_DEG
+    cx, cy = int(lng // cell), int(lat // cell)
+    lat_arr, lng_arr, ids = graph._lat, graph._lng, graph._ids
+    seen: set[tuple[int, int]] = set()
+    cands: list[tuple[float, int]] = []
+    r = 0
+    while r <= _SNAP_MAX_RING:
+        for gx in range(cx - r, cx + r + 1):
+            for gy in range(cy - r, cy + r + 1):
+                key = (gx, gy)
+                if key in seen:
+                    continue
+                seen.add(key)
+                for i in grid.get(key, ()):
+                    cands.append((haversine_km(lat, lng, lat_arr[i], lng_arr[i]), ids[i]))
+        if len(cands) >= _SNAP_CANDIDATES:
+            break
+        r += 1
+    if not cands:  # 图外/稀疏：退回全量（罕见，保证不退化）
+        cands = [
+            (haversine_km(lat, lng, lat_arr[i], lng_arr[i]), ids[i])
+            for i in range(len(lat_arr))
+        ]
+    cands.sort(key=lambda x: x[0])
+    return cands
+
+
 def _nearest_node(
     graph: RoutingGraph, lat: float, lng: float, mode: str | None = None
 ) -> int:
@@ -362,10 +606,7 @@ def _nearest_node(
     处就有属于主路网 39 万节点分量的承接点）。靠"几何最近 + 有边可达"挡
     不住这种死岛——死岛内部也有 footway 可达边，需用分量大小过滤。
     """
-    ranked = sorted(
-        ((haversine_km(lat, lng, nlat, nlng), nid) for nid, (nlat, nlng) in graph.nodes.items()),
-        key=lambda x: x[0],
-    )
+    ranked = _snap_candidates(graph, lat, lng)
     assert ranked  # 图必须有节点
     best = ranked[0][1]  # 兜底：纯几何最近
     if mode is None:
@@ -402,9 +643,12 @@ _SNAP_CANDIDATES = 64
 _CONTRACT_MAX_M = 300.0
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _CEdge:
-    """收缩后的一条边：target(保留节点) + 里程 + 类别 + via(中间原节点，按序)。"""
+    """收缩后的一条边：target(保留节点) + 里程 + 类别 + via(中间原节点，按序)。
+
+    ``slots`` 省掉每实例 __dict__——收缩图可达数十万边，是规划期的内存大头之一。
+    """
 
     target: int
     distance_m: float
@@ -417,83 +661,82 @@ class _ContractedGraph:
 
     def __init__(self, graph: "RoutingGraph"):
         self.adj: dict[int, list[_CEdge]] = {}
-        self.node_rep: dict[int, int] = {}  # 原节点 → 所属保留节点
-        self.ends: dict[int, set[int]] = {}  # 被收缩节点 → 所在链的保留端点集合
+        self._g = graph
+        # 原节点（**紧凑下标**）→ 所属保留节点下标；未收缩者指向自身。
+        # 用 array 而非 dict：百万级节点下 dict 的 key/value int 对象要 ~70MB，array 只要 4B/项。
+        self.node_rep = array("i", range(len(graph._ids)))
         self.coords = graph.nodes
         self._build(graph)
 
     def rep(self, n: int) -> int:
-        return self.node_rep.get(n, n)
-
-    def rep_toward(self, n: int, toward: int) -> int:
-        """把节点归位到保留节点；若 n 被收缩，取所在链**距 toward 更近**的那一端。
-
-        （否则起点落在长链内部时会被强行归到远端 → 路线先折返再前进。）
-        """
-        if self.node_rep.get(n, n) == n:
-            return n
-        ends = self.ends.get(n)
-        if not ends:
-            return self.node_rep.get(n, n)
-        tb = self.coords.get(toward)
-        if tb is None:
-            return next(iter(ends))
-        return min(ends, key=lambda e: haversine_km(*self.coords[e], *tb))
+        i = self._g._id2idx.get(n)
+        return n if i is None else self._g._ids[self.node_rep[i]]
 
     def _build(self, graph: "RoutingGraph") -> None:
-        adj = graph.adj
+        """在 **CSR 下标空间**里收缩（`kept`/`used` 用字节位图，避免百万级 set/tuple 的峰值）。
+
+        仅在产出边上把下标还原成 OSM id（`_CEdge`/`via` 仍存 id，供路径拼接）。
+        """
+        graph.finalize()  # 构建期图可能还没压成 CSR（测试/ob外路径）
+        off, tgt, dist_arr, cats = graph._off, graph._tgt, graph._dist, graph._cat
+        ids, idx = graph._ids, graph._id2idx
+        n_nodes, n_edges = len(ids), len(tgt)
+
         # 保留节点：度 != 2，或度=2 但两侧类别不同（类别分界，收缩后单边须同类）
-        kept: set[int] = set()
-        for n, es in adj.items():
-            if len(es) != 2 or es[0].category != es[1].category:
-                kept.add(n)
-        for n in graph.nodes:
-            if n not in adj:
-                kept.add(n)
-        # 每个弱连通分量至少一个保留节点（纯环/纯链图：任取最小 id）
-        for comp in _weak_components(graph):
-            if not (comp & kept):
-                kept.add(min(comp))
-        for n in graph.nodes:
-            if n in kept:
-                self.node_rep[n] = n
+        kept = bytearray(n_nodes)
+        for i in range(n_nodes):
+            s = off[i]
+            if (off[i + 1] - s) != 2 or cats[s] != cats[s + 1]:
+                kept[i] = 1
+        # 每个弱连通分量至少一个保留节点（纯环/纯链图：任取下标最小的）
+        for comp in _weak_components_idx(graph):
+            if not any(kept[i] for i in comp):
+                kept[min(comp)] = 1
 
-        used: set[tuple[int, int]] = set()
+        used = bytearray(n_edges)  # 已用的**原边**位图（按 CSR flat 下标）
 
-        def other(cur: int, prev: int) -> RouteEdge | None:
-            outs = [e for e in adj.get(cur, []) if e.target != prev]
-            return outs[0] if len(outs) == 1 else None
+        def other_idx(cur_i: int, prev_i: int) -> int:
+            """cur_i 唯一的不回到 prev_i 的出边 flat 下标；0 或 >1 条 → -1。"""
+            found = -1
+            for k in range(off[cur_i], off[cur_i + 1]):
+                if tgt[k] != prev_i:
+                    if found >= 0:
+                        return -1
+                    found = k
+            return found
 
-        pending = list(kept)  # 工作队列：新提升的伪路口也要作为锚点继续收缩
+        pending = [i for i in range(n_nodes) if kept[i]]  # 新提升的伪路口也继续作为锚点
         while pending:
-            a = pending.pop()
-            for e0 in adj.get(a, []):
-                if (a, e0.target) in used:
+            a_i = pending.pop()
+            for k0 in range(off[a_i], off[a_i + 1]):
+                if used[k0]:
                     continue
-                used.add((a, e0.target))
-                cur, prev = e0.target, a
-                cat, dist = e0.category, e0.distance_m
+                used[k0] = 1
+                cur_i, prev_i = tgt[k0], a_i
+                cat, dist = cats[k0], dist_arr[k0]
                 via: list[int] = []
                 guard = 0
-                while cur not in kept and guard < 1_000_000:
+                while not kept[cur_i] and guard < 1_000_000:
                     guard += 1
-                    nxt = other(cur, prev)
-                    if nxt is None or nxt.category != cat:
+                    nk = other_idx(cur_i, prev_i)
+                    if nk < 0 or cats[nk] != cat:
                         break  # 异常/类别变化 → 在 cur 处截断
-                    if dist + nxt.distance_m > _CONTRACT_MAX_M:
+                    if dist + dist_arr[nk] > _CONTRACT_MAX_M:
                         break  # 超过链长上限 → cur 作为伪路口保留
-                    via.append(cur)
-                    used.add((cur, nxt.target))
-                    dist += nxt.distance_m
-                    prev, cur = cur, nxt.target
-                if cur not in kept:
-                    kept.add(cur)  # 截断点提升为保留节点（伪路口/分界）
-                    self.node_rep[cur] = cur
-                    pending.append(cur)
-                self.adj.setdefault(a, []).append(_CEdge(cur, dist, cat, tuple(via)))
+                    via.append(cur_i)
+                    used[nk] = 1
+                    dist += dist_arr[nk]
+                    prev_i, cur_i = cur_i, tgt[nk]
+                if not kept[cur_i]:
+                    kept[cur_i] = 1  # 截断点提升为保留节点（伪路口/分界）
+                    pending.append(cur_i)
+                a_id = ids[a_i]
+                self.adj.setdefault(a_id, []).append(
+                    _CEdge(ids[cur_i], dist, _CODE_CAT[cat], tuple(ids[v] for v in via))
+                )
                 for v in via:
-                    self.node_rep.setdefault(v, a)
-                    self.ends.setdefault(v, set()).update((a, cur))
+                    if self.node_rep[v] == v:  # 等价 dict.setdefault（首次写入才生效）
+                        self.node_rep[v] = a_i
 
 
 def _contraction(graph: "RoutingGraph") -> _ContractedGraph:
@@ -504,25 +747,29 @@ def _contraction(graph: "RoutingGraph") -> _ContractedGraph:
     return c
 
 
-def _weak_components(graph: "RoutingGraph") -> list[set[int]]:
-    """无向连通分量（保证每个分量至少一个保留节点）。"""
-    seen: set[int] = set()
-    comps: list[set[int]] = []
-    for nid in graph.nodes:
-        if nid in seen:
+def _weak_components_idx(graph: "RoutingGraph") -> "Iterator[list[int]]":
+    """连通分量（**紧凑下标**，惰性生成器：一次只持一个分量，`seen` 用字节位图）。
+
+    只沿出边走（与原实现一致）；缩调用它保证每个分量至少一个保留节点。
+    """
+    off, tgt = graph._off, graph._tgt
+    n_nodes = len(graph._ids)
+    seen = bytearray(n_nodes)
+    for start in range(n_nodes):
+        if seen[start]:
             continue
-        stack = [nid]
-        seen.add(nid)
-        comp: set[int] = set()
+        seen[start] = 1
+        comp = [start]
+        stack = [start]
         while stack:
-            u = stack.pop()
-            comp.add(u)
-            for e in graph.adj.get(u, []):
-                if e.target not in seen:
-                    seen.add(e.target)
-                    stack.append(e.target)
-        comps.append(comp)
-    return comps
+            i = stack.pop()
+            for k in range(off[i], off[i + 1]):
+                j = tgt[k]
+                if not seen[j]:
+                    seen[j] = 1
+                    comp.append(j)
+                    stack.append(j)
+        yield comp
 
 
 def _walk_chain(graph: "RoutingGraph", a: int, b: int, max_hops: int = 100000) -> list[int]:
@@ -745,20 +992,54 @@ def _path_edges(graph: RoutingGraph, path: list[int]) -> set[tuple[int, int]]:
     return edges
 
 
-def save_pack(graph: RoutingGraph, path: Path) -> Path:
-    """把路线图序列化为区域路网包（JSON，紧凑数组）。"""
+# ---------- 二进制转储（子进程建图 → 父进程读回；数组直读，父进程内存 = 数组本身） ----------
+
+_BIN_MAGIC = b"TFG1"
+
+
+def dump_graph_binary(graph: RoutingGraph, path: Path) -> Path:
+    """把图写成二进制（header + 各并列数组原样 tofile）。仅供同机子进程/父进程传递。"""
+    graph.finalize()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(graph.to_pack(), ensure_ascii=False), encoding="utf-8")
+    meta = {"n": len(graph._ids), "e": len(graph._tgt)}
+    head = json.dumps(meta).encode("utf-8")
+    with open(path, "wb") as f:
+        f.write(_BIN_MAGIC)
+        f.write(struct.pack("<I", len(head)))
+        f.write(head)
+        for arr in (graph._ids, graph._lat, graph._lng, graph._off,
+                    graph._tgt, graph._dist, graph._cat, graph._surf, graph._safe):
+            arr.tofile(f)
     return path
 
 
-def load_pack(path: Path) -> RoutingGraph:
-    """从区域路网包文件还原 RoutingGraph；损坏即报错。"""
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (ValueError, OSError) as exc:
-        raise ValueError(f"路网包损坏/不可读: {path}") from exc
-    return RoutingGraph.from_pack(raw)
+def load_graph_binary(path: Path) -> RoutingGraph:
+    """从 :func:`dump_graph_binary` 产物还原图（数组 fromfile，不经 JSON 中间结构）。"""
+    g = RoutingGraph()
+    with open(path, "rb") as f:
+        if f.read(4) != _BIN_MAGIC:
+            raise ValueError(f"不是图二进制文件: {path}")
+        (hlen,) = struct.unpack("<I", f.read(4))
+        meta = json.loads(f.read(hlen))
+        n, e = int(meta["n"]), int(meta["e"])
+
+        def rd(typecode: str, count: int):
+            a = array(typecode)
+            a.fromfile(f, count)
+            return a
+
+        g._ids = rd("q", n)
+        g._lat = rd("d", n)
+        g._lng = rd("d", n)
+        g._off = rd("i", n + 1)
+        g._tgt = rd("i", e)
+        g._dist = rd("f", e)
+        g._cat = rd("b", e)
+        g._surf = rd("b", e)
+        g._safe = rd("b", e)
+    g._id2idx = {int(nid): i for i, nid in enumerate(g._ids)}
+    g._buckets = None
+    return g
 
 
 def plan_route(

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 切区域离线底图（M3 路书底图，§7 三产物之 2 · 多区域并集）：OSM PBF → pmtiles。
-# 与 scripts/build-routing-pack.sh 共享同一份 PBF；后端「并集路由」按 bbox 服务。
+# 后端「并集路由」按 bbox 服务；与路网图共用同一份本地 PBF。
 #
 # 两档产物（--root 指数据根，默认 backend/travel_data）：
 #   --low      低档：省全域 z0–10 → <root>/regions/<province>_low.pmtiles（持久，登记 manifest）

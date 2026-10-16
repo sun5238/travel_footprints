@@ -26,6 +26,7 @@ import {
   sliceLineByKm,
   smoothPathD,
   splitCandidatesByCommon,
+  starsToHtml,
   stopLabel,
   tilesCovered,
 } from "../../frontend/logic_routebook.js";
@@ -977,4 +978,17 @@ test("parseLastCity 容错：合法解析 / 缺失损坏非法 → null", () => 
   assert.equal(parseLastCity('{"name":"成都","lng":104.06}'), null); // 缺 lat
   assert.equal(parseLastCity('{"lng":104,"lat":30}'), null); // 缺 name
   assert.equal(parseLastCity('{"name":" ","lng":104,"lat":30}'), null); // 空名
+});
+
+// ---- 质量评分星级 ----
+test("starsToHtml: 满/空星串，越高越推荐", () => {
+  assert.equal(starsToHtml(5), "★★★★★");
+  assert.equal(starsToHtml(3), "★★★☆☆");
+  assert.equal(starsToHtml(1), "★☆☆☆☆");
+});
+test("starsToHtml: 越界夹到 0..5，非法输入为空", () => {
+  assert.equal(starsToHtml(0), "☆☆☆☆☆");
+  assert.equal(starsToHtml(9), "★★★★★");
+  assert.equal(starsToHtml(null), "");
+  assert.equal(starsToHtml("x"), "");
 });

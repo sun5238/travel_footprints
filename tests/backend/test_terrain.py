@@ -1,6 +1,6 @@
 """3D 地形打包纯函数：Web-Mercator 瓦片切块（tile_range）。
 
-不依赖网络/栅格库；下载与 pmtiles-convert 是构建时行为（同 test_treecover 只测纯逻辑）。
+不依赖网络/栅格库；下载与 pmtiles-convert 是构建时行为（只测纯逻辑）。
 """
 
 from __future__ import annotations

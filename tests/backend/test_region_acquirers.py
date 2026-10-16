@@ -1,8 +1,4 @@
-"""区域取数（Strategy 模式）测试：PBF 优先、Overpass 降级、产物缓存、互不耦合。
-
-全部打桩外网（下载/Overpass 拉取），验证两源通过同一 RegionSource 接口、
-`acquire_region` 按注册表顺序尝试。
-"""
+"""区域取数测试：本地 PBF 源只切底图（不建路网包、不联网）。"""
 
 from __future__ import annotations
 
@@ -49,53 +45,29 @@ def fake_slice(monkeypatch):
     return calls
 
 
-# 合成 Overpass「路网」JSON：node 1/2 + cycleway way
-SYNTH = {
-    "elements": [
-        {"type": "node", "id": 1, "lat": 30.0, "lon": 100.0},
-        {"type": "node", "id": 2, "lat": 30.0, "lon": 100.01},
-        {"type": "way", "id": 10, "nodes": [1, 2], "tags": {"highway": "cycleway"}},
-    ]
-}
 
 
-def test_geofabrik_first_then_overpass_fallback(tmp_path, monkeypatch):
-    # Geofabrik 缺省级 id → 必然不可用（不联网）；Overpass 打桩后接管并建包到缓存
-    monkeypatch.setattr("travel.overpass_build.fetch_overpass_roads", lambda bbox: SYNTH)
+def test_no_pbf_raises_no_overpass_fallback(tmp_path, monkeypatch):
+    """无本地 PBF → 直接 RegionUnavailable（不再回退 Overpass，也不建包）。"""
     spec = ra.spec_from_city({"id": 88, "name": "测试市", "lat": 30.5, "lng": 104.0})
-    products = ra.acquire_region(spec, tmp_path)
-    assert products.source == "overpass"
-    assert products.tiles_path is None  # Overpass 源不产瓦片（在线瓦片兜底）
-    assert products.pack_path is not None and products.pack_path.exists()
-    # 再次调用 → 缓存命中（pack 已存在），仍由 Overpass 源返回、不再拉取
-    products2 = ra.acquire_region(spec, tmp_path)
-    assert products2.source == "overpass"
-    assert products2.pack_path == products.pack_path
+    with pytest.raises(ra.RegionUnavailable):
+        ra.acquire_region(spec, tmp_path)
+    assert not (tmp_path / "regions" / "88" / "pack.json").exists()
 
 
-def test_geofabrik_builds_pack_when_available(tmp_path, monkeypatch, fake_slice):
-    # 本地已有覆盖该区域的 PBF（按 header bbox 找，认范围不认名）→ 建路网包 + 补切底图；**不下载**
+def test_geofabrik_tiles_only_no_pack(tmp_path, monkeypatch, fake_slice):
+    # 本地已有覆盖该区域的 PBF → **只切底图**，不建、不落路网包；不下载。
     from pbf_fixture import mk_osm_pbf
 
     downloaded: list = []
     monkeypatch.setattr(ra, "_http_download", lambda *a, **k: downloaded.append(a))
 
-    def fake_pbf(path, bbox=None):
-        g = RoutingGraph()
-        g.add_node(1, 30.0, 100.0)
-        g.add_node(2, 30.0, 100.01)
-        g.add_edge(1, RouteEdge(2, 1000, "cycleway"))
-        g.add_edge(2, RouteEdge(1, 1000, "cycleway"))
-        return g
 
-    monkeypatch.setattr("travel.packbuild.pbf_to_graph", fake_pbf)
-    # 异名 + 嵌套目录的本地 PBF，header 覆盖四川（含成都 city_bbox）
     mk_osm_pbf(tmp_path / "pbf" / "asia" / "china" / "sichuan-261006.osm.pbf", (26.04, 97.31, 34.33, 108.55))
     spec = ra.RegionSpec(city_id="c1", city_name="成都", lat=30.6, lng=104.0)
     products = ra.acquire_region(spec, tmp_path)
-    assert products.source == "geofabrik"  # 走 PBF 源，不落到 Overpass
-    assert products.pack_path is not None and products.pack_path.exists()
-    assert products.pack_path.parent.name == "c1"
+    assert products.source == "geofabrik"
+    assert not (tmp_path / "regions" / "c1" / "pack.json").exists()
     assert products.tiles_path is not None
     assert products.tiles_error is None
     assert (tmp_path / "regions" / "sichuan_low.pmtiles").exists()
@@ -142,7 +114,7 @@ def test_region_ensure_endpoint_flow(tmp_path, monkeypatch):
     def fake_acquire(spec_, root, progress=None, sources=None):
         if progress:
             progress("拉取中…", 0.5)
-        return ra.RegionProducts(source="overpass", pack_path=None)
+        return ra.RegionProducts(source="geofabrik")
 
     monkeypatch.setattr(api, "acquire_region", fake_acquire)
 
@@ -158,17 +130,13 @@ def test_region_ensure_endpoint_flow(tmp_path, monkeypatch):
                 break
             time.sleep(0.02)
         assert st["state"] == "done"
-        assert st["source"] == "overpass"
+        assert st["source"] == "geofabrik"
         assert app.state.archive.region_id == "c1"  # 已切到该规划区域
 
 
 def test_acquire_region_all_sources_fail(tmp_path, monkeypatch):
     # 两源都失败 → RegionUnavailable，不带半点产物
     monkeypatch.setattr(ra, "_http_download", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("down")))
-    monkeypatch.setattr(
-        "travel.overpass_build.fetch_overpass_roads",
-        lambda bbox: (_ for _ in ()).throw(RuntimeError("overpass down")),
-    )
     spec = ra.RegionSpec(
         city_id="x",
         city_name="x",
@@ -233,14 +201,11 @@ def test_ensure_vector_tiles_swallows_errors(tmp_path, monkeypatch):
     assert err and "底图切片不可用" in err
 
 
-def test_geofabrik_tiles_failure_keeps_pack(tmp_path, monkeypatch):
-    """切片失败不影响路网包：pack 仍 ok，tiles_error 有值、tiles_path None。"""
+def test_geofabrik_tiles_failure_reports_error(tmp_path, monkeypatch):
+    """切片失败非致命：tiles_error 有值、tiles_path None（不阻塞，也不建包）。"""
     pbf = tmp_path / "pbf" / "sichuan-261006.osm.pbf"
     pbf.parent.mkdir(parents=True, exist_ok=True)
     pbf.write_bytes(b"pbf")
-    pack = tmp_path / "regions" / "c1" / "pack.json"
-    pack.parent.mkdir(parents=True, exist_ok=True)
-    pack.write_text("{}", encoding="utf-8")  # pack 缓存命中
 
     def boom(*_a, **_k):
         raise ValueError("缺 tilemaker")
@@ -255,6 +220,5 @@ def test_geofabrik_tiles_failure_keeps_pack(tmp_path, monkeypatch):
     )
     products = ra.acquire_region(spec, tmp_path)
     assert products.source == "geofabrik"
-    assert products.pack_path == pack and pack.exists()
     assert products.tiles_path is None
     assert products.tiles_error and "底图切片不可用" in products.tiles_error

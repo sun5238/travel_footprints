@@ -23,14 +23,16 @@ from .routing import (
     _edges_between,
     _nearest_node,
     _path_edges,
+    graph_bbox,
     haversine_km,
-    load_pack,
     plan_enclosing_loop,
     plan_loop_candidates,
     plan_route,
     route_time_min,
 )
 from .routebook_pack import read_routebook_zip, write_routebook_zip
+from .poi_sidecar import PoiSidecar
+from .quality import score_route
 from .config import DEFAULT_TIMEZONE, ensure_layout, resolve_data_root
 from .db import connect
 from .models import (
@@ -145,6 +147,52 @@ def _replace_route_stops(s: Session, routebook_id: int, stops: list[dict[str, An
         s.add(RouteStop(routebook_id=routebook_id, **st))
 
 
+def _pts_bbox(pts: list[tuple[float, float]]) -> tuple[float, float, float, float]:
+    """(lat,lng) 序列 → ``(south, west, north, east)``。"""
+    lats = [p[0] for p in pts]
+    lngs = [p[1] for p in pts]
+    return (min(lats), min(lngs), max(lats), max(lngs))
+
+
+def _covers_bbox(outer: tuple[float, float, float, float], inner: tuple[float, float, float, float]) -> bool:
+    """outer(s,w,n,e) 是否覆盖 inner。"""
+    return outer[0] <= inner[0] and outer[1] <= inner[1] and outer[2] >= inner[2] and outer[3] >= inner[3]
+
+
+def _needed_bbox(points: list, loop: dict | None) -> tuple[float, float, float, float] | None:
+    """本次规划要覆盖的走廊框（s,w,n,e）；点数不足/无锚点 → None。"""
+    from .corridor import buffer_km_for, corridor_bbox, loop_bbox
+
+    if loop is not None:
+        return loop_bbox(loop["anchor"], loop["radius_km"])
+    pts = [
+        (float(p["lat"]), float(p["lng"]))
+        for p in points
+        if p.get("lat") is not None and p.get("lng") is not None
+    ]
+    if not pts:
+        return None
+    if len(pts) == 1:
+        return corridor_bbox(pts, buffer_km_for(pts))
+    return _pts_bbox(pts)
+
+
+def _loop_radius_km(
+    anchor: tuple[float, float],
+    pts: list[tuple[float, float]],
+    max_perimeter_km: float,
+) -> float:
+    """环线走廊半径：周长上限反推的基础值 + 到最远输入点（途经点/环绕中心）的距离。
+
+    单锚点时取基础值（≈周长上限/(2π)）；有途经点/中心点时要够把它们包进来。
+    """
+    from .corridor import _MIN_BUFFER_KM
+
+    base = max(_MIN_BUFFER_KM, max_perimeter_km / 6.283185307179586)
+    far = max((haversine_km(anchor[0], anchor[1], p[0], p[1]) for p in pts), default=0.0)
+    return base + far
+
+
 class Archive:
     """一个数据根目录 = 一个 Archive 实例；所有路径相对，绝对路径只在本类内从数据根推导。"""
 
@@ -159,11 +207,33 @@ class Archive:
         self._engine, self._factory = connect(self.root)
         # M4 路书：轻量路由图（真实图来自区域路网包构建工具，ADR-0008）
         self._routing_graph = routing_graph
+        # 骑行质量评分用的 POI 侧车（风景/补给/负面），惰性载入。
+        self._poi_sidecar: PoiSidecar | None = None
+        self._poi_loaded = False
         # 当前规划区域（产物目录 regions/<region_id>/；多区域并存时切换此 id）。
         self.region_id = region_id
 
     def close(self) -> None:
         self._engine.dispose()
+
+    def release_routing_graph(self) -> None:
+        """释放进程内路网图（离开编辑器 / 切城市时调用，回收内存）。"""
+        self._routing_graph = None
+
+    def warm_graph(self, points: list, mode: str = "driving", *, loop: dict | None = None) -> bool:
+        """按需建好本次规划要用的走廊图并缓存（供异步预热；不落盘）。
+
+        返回**该走廊是否真被覆盖**——建不出时 `_graph_for_points` 会回退当前图，
+        那种情况不算就绪（否则预热会误报成功）。
+        """
+        self._graph_for_points(points or [], mode, loop=loop)
+        return self.graph_ready_for(points, loop=loop)
+
+    def graph_ready_for(self, points: list, *, loop: dict | None = None) -> bool:
+        """当前进程内图是否已覆盖本次规划所需走廊（**不建图**，供预热端点快判）。"""
+        need = _needed_bbox(points, loop)
+        cur = self._routing_graph
+        return need is not None and cur is not None and _covers_bbox(graph_bbox(cur), need)
 
     def _session(self) -> Session:
         return self._factory()
@@ -173,20 +243,12 @@ class Archive:
         ensure_layout(self.root)
         self._engine, self._factory = connect(self.root)
 
-    def _load_routing_pack(self) -> RoutingGraph | None:
-        """载入当前规划区域的路网包（惰性，仅首次 recalc 触发）。
-
-        优先 regions/<region_id>/pack.json（推荐布局）；旧单区域 routing/pack.json 兜底。
-        """
-        pack_path = self.root / "regions" / self.region_id / "pack.json"
-        if not pack_path.exists():
-            pack_path = self.root / "routing" / "pack.json"
-        if not pack_path.exists():
-            return None
-        try:
-            return load_pack(pack_path)
-        except ValueError:
-            return None
+    def _poi(self) -> PoiSidecar | None:
+        """当前区域的 POI 侧车（惰性载入一次；缺文件 → None）。"""
+        if not self._poi_loaded:
+            self._poi_sidecar = PoiSidecar.load(self.root / "regions" / self.region_id / "poi.json")
+            self._poi_loaded = True
+        return self._poi_sidecar
 
     def abs_path(self, rel: str) -> Path:
         return self.root / rel
@@ -740,20 +802,18 @@ class Archive:
             # 段级混合走 geometry_source=engine（手绘段单独存 manual_segments）。
             if book.geometry_source == "override":
                 raise ValueError("当前为整条手绘覆盖线，重算不会覆盖；如需引擎线请先清除覆盖")
-        if self._routing_graph is None:
-            self._routing_graph = self._load_routing_pack()
-            if self._routing_graph is None:
-                raise ValueError("未配置路网图（请先建区域路网包并放入数据根 regions/<区域>/pack.json，见 scripts/build-routing-pack.sh）")
         eff_mode = mode or book.mode
         eff_profile = _ALT_PROFILES[0]
         pois = [
             (st["lat"], st["lng"]) for st in stops if st["lat"] is not None and st["lng"] is not None
         ]
         located = [p for p in points if p.get("lat") is not None and p.get("lng") is not None]
+        # 取图：当前区域包覆盖则用它，跨区域则用/建走廊包（见 _ensure_graph）。
+        graph = self._ensure_graph(located, eff_mode)
         # 仅保留仍落在此序列上的手绘段（途经点删改后 min/max 对可能不再相邻 → 丢弃）
         manual = _parse_manual_segments(book.manual_segments)
         coords, total_m, _ = _compute_segments(
-            self._routing_graph, located, manual, eff_mode, eff_profile, pois or None
+            graph, located, manual, eff_mode, eff_profile, pois or None
         )
         line: dict[str, Any] = {"type": "LineString", "coordinates": coords}
         with self._session() as s:
@@ -764,7 +824,7 @@ class Archive:
             if not book.mileage_manual:
                 book.mileage_km = round(total_m / 1000.0, 1)
             # 预估骑行时间随线刷新（物理时间，与里程同源）
-            book.duration_min = route_time_min(self._routing_graph, coords, eff_mode)
+            book.duration_min = route_time_min(graph, coords, eff_mode)
             # 重算落库时同步记忆覆盖的 mode（避免参数漂移）
             if mode is not None:
                 book.mode = eff_mode
@@ -848,26 +908,163 @@ class Archive:
                 raise ValueError("当前为整条手绘覆盖线，不能生成备选；如需引擎线请先清除覆盖")
             eff_mode = mode or book.mode
             eff_profile = _ALT_PROFILES[0]
-        if self._routing_graph is None:
-            self._routing_graph = self._load_routing_pack()
-            if self._routing_graph is None:
-                raise ValueError("未配置路网图（请先建区域路网包并放入数据根 regions/<区域>/pack.json，见 scripts/build-routing-pack.sh）")
+        graph = self._ensure_graph(points, eff_mode)
         pois = [
             (st["lat"], st["lng"]) for st in stops if st["lat"] is not None and st["lng"] is not None
         ]
         located = [p for p in points if p.get("lat") is not None and p.get("lng") is not None]
         manual = _parse_manual_segments(book.manual_segments)
         return _compute_candidates(
-            self._routing_graph, located, manual, eff_mode, eff_profile, pois or None, count
+            graph, located, manual, eff_mode, eff_profile, pois or None, count
         )
 
-    def _ensure_graph(self) -> RoutingGraph:
-        """加载并缓存路网图；无图抛清晰错误（规划/备选共用）。"""
+    def _ensure_graph(
+        self, points: list | None = None, mode: str = "driving", *, loop: dict | None = None
+    ) -> RoutingGraph:
+        """加载并缓存路网图；无图抛清晰错误（规划/备选共用）。
+
+        给了 ``points`` 时按起终点走廊取图：当前图覆盖则用它，否则用/建**走廊图**
+        （见 ``_graph_for_points``）。``loop`` 非空时按环线走廊取（单锚点也能建）。
+        """
+        if points or loop:
+            g = self._graph_for_points(points or [], mode, loop=loop)
+            if g is not None:
+                return g
         if self._routing_graph is None:
-            self._routing_graph = self._load_routing_pack()
-            if self._routing_graph is None:
-                raise ValueError("未配置路网图（请先建区域路网包并放入数据根 regions/<区域>/pack.json，见 scripts/build-routing-pack.sh）")
+            raise ValueError("无可用路网图（本地无覆盖该区域的 PBF，请在设置页下载对应省份 PBF）")
         return self._routing_graph
+
+    def _graph_for_points(
+        self, points: list, mode: str = "driving", *, loop: dict | None = None
+    ) -> RoutingGraph | None:
+        """按起终点（或环线）走廊取图；确实取不到时返回 None（调用方回退到当前图）。"""
+        from .corridor import loop_bbox
+
+        pts = [
+            (float(p["lat"]), float(p["lng"]))
+            for p in points
+            if p.get("lat") is not None and p.get("lng") is not None
+        ]
+        cur = self._routing_graph  # 进程内缓存；不落盘、不读盘
+
+        if loop is not None:
+            # 环线：按「锚点 ± radius 外接框」判定覆盖（单点框无法反应该框，故不能用 _pts_bbox）
+            need = loop_bbox(loop["anchor"], loop["radius_km"])
+            if cur is not None and _covers_bbox(graph_bbox(cur), need):
+                self._routing_graph = cur
+                return cur
+            built = self._ensure_corridor_graph(pts, mode, loop=loop)
+            self._routing_graph = built if built is not None else cur
+            return self._routing_graph
+
+        if not pts:
+            return None
+        if len(pts) == 1:
+            # 单点（如 /nearest-road 点击）：以其为中心建固定小框走廊（不收敛）。
+            from .corridor import buffer_km_for, corridor_bbox
+
+            need = corridor_bbox(pts, buffer_km_for(pts))
+            if cur is not None and _covers_bbox(graph_bbox(cur), need):
+                self._routing_graph = cur
+                return cur
+            built = self._ensure_corridor_graph(pts, mode, fixed_bbox=need)
+            self._routing_graph = built if built is not None else cur
+            return self._routing_graph
+
+        if cur is not None and _covers_bbox(graph_bbox(cur), _pts_bbox(pts)):
+            self._routing_graph = cur
+            return cur
+        built = self._ensure_corridor_graph(pts, mode)
+        self._routing_graph = built if built is not None else cur
+        return self._routing_graph
+
+    def _plan_loop(self, graph: RoutingGraph, loop: dict) -> list[dict[str, Any]]:
+        """在给定图上规划环线候选（**不取图**，供 loop_draft 与走廊收敛共用）。
+
+        环绕中心 → `plan_enclosing_loop`（空则回退）；否则 → `plan_loop_candidates`。
+        """
+        anchor = loop["anchor"]
+        center = loop.get("center")
+        mode = loop.get("mode", "driving")
+        if center is not None:
+            res = plan_enclosing_loop(
+                graph, center[0], center[1], mode=mode,
+                anchor_lat=anchor[0], anchor_lng=anchor[1],
+                min_perimeter_km=0.5, max_perimeter_km=loop["max_perimeter_km"],
+                max_candidates=loop.get("max_candidates", 4),
+            )
+            if res:
+                return res
+        return plan_loop_candidates(
+            graph, anchor[0], anchor[1], mode=mode,
+            min_perimeter_km=loop.get("min_perimeter_km", 10.0),
+            max_perimeter_km=loop["max_perimeter_km"],
+            max_candidates=loop.get("max_candidates", 4),
+        )
+
+    def _ensure_corridor_graph(
+        self,
+        pts: list[tuple[float, float]],
+        mode: str,
+        *,
+        loop: dict | None = None,
+        fixed_bbox: tuple[float, float, float, float] | None = None,
+    ) -> RoutingGraph | None:
+        """起终点（或环线/单点）走廊不在当前图内时，用本地 PBF 建**内存**走廊图（单张无缝图）。
+
+        无本地 PBF / 建图失败 → None（调用方回退当前图，不阻塞规划）。
+        """
+        from . import pbfstore
+        from .corridor import adaptive_corridor, buffer_km_for, corridor_bbox, loop_bbox
+        from .packbuild import build_graph_subprocess
+
+        if fixed_bbox is not None:
+            swne = fixed_bbox
+            anchor = radius_km = None
+        elif loop is not None:
+            anchor = loop["anchor"]
+            radius_km = loop["radius_km"]
+            swne = loop_bbox(anchor, radius_km)
+        else:
+            swne = corridor_bbox(pts, buffer_km_for(pts))
+            anchor = radius_km = None
+        pbfs = pbfstore.covers(self.root, swne)
+        if not pbfs:
+            return None
+        workdir = self.root / "tmp" / "osmium"
+        start = [{"lat": la, "lng": ln} for la, ln in pts]
+
+        def _build(bb: tuple[float, float, float, float]) -> RoutingGraph:
+            py = (bb[1], bb[0], bb[3], bb[2])  # (s,w,n,e) → pyrosm (minlon,minlat,maxlon,maxlat)
+            # 子进程建图：把 pandas/pyrosm 的内存峰值隔离出去，退出即归还 OS。
+            return build_graph_subprocess(pbfs, bbox=py, workdir=workdir)
+
+        if fixed_bbox is not None:  # 单点：固定框，建一次即可，不收敛
+            try:
+                return _build(swne)
+            except Exception:  # noqa: BLE001
+                return None
+
+        def _plan(g: RoutingGraph) -> tuple[bool, list[tuple[float, float]]]:
+            if loop is not None:
+                cands = self._plan_loop(g, loop)
+                if not cands:
+                    return False, []
+                ring = cands[0]["line"]["coordinates"]
+                return True, [(c[1], c[0]) for c in ring]
+            res = plan_route(g, start, mode=mode)
+            if res is None:
+                return False, []
+            return True, [(c[1], c[0]) for c in res["line"]["coordinates"]]
+
+        try:
+            graph, _bbox, _marker = adaptive_corridor(
+                pts, _build, _plan, is_loop=loop is not None, anchor=anchor,
+                radius_km=radius_km, max_rounds=2,
+            )
+        except Exception:  # noqa: BLE001 - 建走廊失败不阻塞规划（回退当前图）
+            return None
+        return graph
 
     def plan_draft(
         self,
@@ -880,8 +1077,8 @@ class Archive:
 
         Returns: {"line": LineString([lng,lat]), "distance_km", "time_min"}
         """
-        graph = self._ensure_graph()
         norm_points = _norm_route_points(points)
+        graph = self._ensure_graph(norm_points, mode)
         norm_stops = _norm_route_stops(stops)
         pois = [
             (st["lat"], st["lng"]) for st in norm_stops if st["lat"] is not None and st["lng"] is not None
@@ -906,8 +1103,8 @@ class Archive:
         count: int = 3,
     ) -> list[dict[str, Any]]:
         """无状态备选（草稿与已存在共用，不落库）。返回 [{line, distance_km, time_min}]。"""
-        graph = self._ensure_graph()
         norm_points = _norm_route_points(points)
+        graph = self._ensure_graph(norm_points, mode)
         norm_stops = _norm_route_stops(stops)
         pois = [
             (st["lat"], st["lng"]) for st in norm_stops if st["lat"] is not None and st["lng"] is not None
@@ -917,9 +1114,40 @@ class Archive:
         return _compute_candidates(graph, located, manual, mode, _ALT_PROFILES[0], pois or None, count)
 
     def profile_from_line(self, line: dict[str, Any] | None) -> dict[str, Any]:
-        """按一条 GeoJSON LineString 算海拔剖面 + 爬坡单元（草稿与已存在共用，不落库）。"""
+        """按一条 GeoJSON LineString 算海拔剖面 + 爬坡单元（草稿与已存在共用，不落库）。
+
+        附带骑行质量评分 ``quality``（见 quality.py）；评分任何异常都只略过、不阻塞剖面。
+        """
         coords = ((line or {}).get("coordinates")) or []
-        return _elevation_profile_from_coords(coords, self.root / "tmp" / "terrain_zxy")
+        result = _elevation_profile_from_coords(coords, self.root / "tmp" / "terrain_zxy")
+        result["quality"] = self._quality_for(coords, result)
+        return result
+
+    def _quality_for(self, coords: list, elevation: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        """算质量评分（需路网包）；无图 / 任何异常 → None（不阻塞调用方）。"""
+        if not coords:
+            return None
+        try:
+            # 沿路线的点 → 按起终点走廊取图（跨区域则用/建走廊包）
+            pts = [{"lat": c[1], "lng": c[0]} for c in coords]
+            graph = self._ensure_graph(pts, "cycling")
+            return score_route(graph, coords, self._poi(), elevation=elevation)
+        except Exception:  # noqa: BLE001 - 评分失败绝不影响规划/剖面主流程
+            return None
+
+    def routebook_quality(self, routebook_id: int) -> dict[str, Any]:
+        """已存在路书的质量评分（GET /routebooks/{id}/quality）。"""
+        book = self.get_routebook(routebook_id)
+        if book is None:
+            raise ValueError(f"路书不存在: {routebook_id}")
+        coords = (((book.get("geometry") or {}).get("geojson")) or {}).get("coordinates") or []
+        if len(coords) < 2:
+            raise ValueError("路书无有效几何，无法评分")
+        elev = _elevation_profile_from_coords(coords, self.root / "tmp" / "terrain_zxy")
+        q = self._quality_for(coords, elev)
+        if q is None:
+            raise ValueError("无路网包，无法评分（请先构建/载入区域路网包）")
+        return q
 
     def loop_draft(
         self,
@@ -947,7 +1175,27 @@ class Archive:
         chain_points = _norm_route_points([anchor] + (waypoints or []))
         if chain_points[0].get("lat") is None or chain_points[0].get("lng") is None:
             raise ValueError("环线锚点需要有坐标")
-        graph = self._ensure_graph()
+        anchor_pt = (chain_points[0]["lat"], chain_points[0]["lng"])
+        center_pt = (
+            (center["lat"], center["lng"])
+            if center is not None and center.get("lat") is not None and center.get("lng") is not None
+            else None
+        )
+        located_pts = [
+            (p["lat"], p["lng"]) for p in chain_points if p.get("lat") is not None and p.get("lng") is not None
+        ]
+        loop = {
+            "anchor": anchor_pt,
+            "center": center_pt,
+            "mode": mode,
+            "radius_km": _loop_radius_km(
+                anchor_pt, located_pts + ([center_pt] if center_pt else []), max_perimeter_km
+            ),
+            "min_perimeter_km": min_perimeter_km,
+            "max_perimeter_km": max_perimeter_km,
+            "max_candidates": max_candidates,
+        }
+        graph = self._ensure_graph(chain_points, mode, loop=loop)
         # 环绕中心模式：找包围 center 的最小环，起点切到环上离锚点最近处
         if center is not None and center.get("lat") is not None and center.get("lng") is not None:
             enclosing = plan_enclosing_loop(
@@ -1249,9 +1497,7 @@ def segments_metrics(archive: "Archive", routebook_id: int) -> dict[str, Any]:  
         raise ValueError("有坐标点不足 2 个，无法计算赛段")
     manual = book.get("manual_segments") or {}
     mode = book["mode"]; profile = _ALT_PROFILES[0]
-    if archive._routing_graph is None:
-        archive._routing_graph = archive._load_routing_pack()
-    graph = archive._routing_graph
+    graph = archive._graph_for_points(points, mode)  # 跨区域则用/建走廊包；取不到回退当前包
 
     segments: list[dict[str, Any]] = []
     total_km = 0.0

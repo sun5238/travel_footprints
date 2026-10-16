@@ -6,7 +6,7 @@
 // 数据源是我们的 tilemaker OpenMapTiles schema 切片（region.pmtiles）：层
 // landcover/landuse/park/water/waterway/building/boundary/transportation/subclass/poi/place。
 //
-// 供 app.js（首页 + 路书）与 worldcover-demo.html 共用，避免两处样式漂移。
+// 供 app.js（首页 + 路书）统一引用，避免多处样式漂移。
 
 const OSM = {
   land: "#f2efe9",           // 陆地基色

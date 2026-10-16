@@ -7,11 +7,11 @@
 - **低档（持久）**：省全域 z0–10 → ``regions/<province>_low.pmtiles``，登记 ``regions/index.json``；
 - **高档（临时）**：0.5° 网格格 z11–16 → ``tmp/tiles_hi/<cell>.pmtiles``（退出/启动即清，不登记）。
 
-与 `packbuild.py` 同源（同一份 PBF），共享下载/版本管理骨架（§7.1）。
+与路网图共用同一份本地 PBF。
 本模块只负责"调 tilemaker"，不复杂数据处理——切片逻辑由 tilemaker + 其
 随包 process.lua/config.json（OpenMapTiles schema）完成。
 
-pyrosm 不是本模块依赖（路网抽取在 packbuild 那条线，§7.2 产物 1）。
+pyrosm 不是本模块依赖（路网抽取在 ``packbuild`` 那条线）。
 """
 
 from __future__ import annotations
@@ -285,7 +285,7 @@ def main(argv: list[str] | None = None) -> None:
     import argparse
 
     ap = argparse.ArgumentParser(description="切 OSM PBF → 区域底图 pmtiles（多区域并集）")
-    ap.add_argument("--pbf", required=True, help="OSM PBF extract 路径（Geofabrik/BBBike，与 build-routing-pack 共享同份 PBF）")
+    ap.add_argument("--pbf", required=True, help="OSM PBF extract 路径（Geofabrik/BBBike；与路网图共用同一份本地 PBF）")
     ap.add_argument("--root", default=None, help="数据根（默认 resolve_data_root()，即 TRAVEL_DATA_ROOT 或 ./travel_data）")
     ap.add_argument("--out", default=None, help="显式输出 pmtiles 路径（纯手动；给定则不走 --low/默认高档布局）")
     ap.add_argument("--profile", default="cycling", help="切片 profile（默认 cycling；tile_profiles/<name>.{json,lua}）")

@@ -847,6 +847,103 @@ button.sec {
   background: #0d9488;
 }
 
+/* 路书编辑器：点位浮标（角色·名字）。根元素由 maplibre 定位（.maplibregl-marker 是
+   position:absolute），故此处**不要**再设 position——style.css 在 maplibre-gl.css
+   之前加载，同权重后写的会赢，设了反而把定位规则顶掉。 */
+.rb-marker {
+  width: 16px;
+  height: 16px;
+}
+
+.rb-marker-dot {
+  position: absolute;
+  inset: 1px;
+  border-radius: 50%;
+  background: #2563eb;
+  border: 2px solid #fff;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.25);
+}
+
+.rb-marker--override .rb-marker-dot {
+  background: #0d9488;
+}
+
+.rb-marker--loop-center .rb-marker-dot {
+  background: #f97316;
+}
+
+/* 标签不吃事件：挡住地图点击/拖拽就没法在点旁边操作了。 */
+.rb-marker-label {
+  position: absolute;
+  left: 16px;
+  top: 50%;
+  transform: translateY(-50%);
+  white-space: nowrap;
+  font-size: 11px;
+  line-height: 1.5;
+  color: #1f2937;
+  background: rgba(255, 255, 255, 0.88);
+  border-radius: 6px;
+  padding: 0 5px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.15);
+  pointer-events: none;
+}
+
+/* 路书编辑器：沿途关键点（常驻胶囊卡片）。整体不吃事件——它铺在地图上方，
+   收事件就等于把地图操作全挡住了。 */
+.rb-landmarks {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.rb-landmark {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  transform: translate(0, -50%);
+  white-space: nowrap;
+}
+
+/* 靠右边缘放不下时翻到点的左侧（flex 反向，圆点仍贴着坐标点） */
+.rb-landmark--flip {
+  flex-direction: row-reverse;
+  transform: translate(-100%, -50%);
+}
+
+.rb-landmark-dot {
+  flex: none;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 2px solid #fff;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.25);
+}
+
+.rb-landmark-lead {
+  flex: none;
+  width: 10px;
+  height: 1px;
+}
+
+.rb-landmark-pill {
+  font-size: 11px;
+  line-height: 1.6;
+  padding: 1px 7px;
+  border-radius: 999px;
+  color: #fff;
+}
+
+.rb-landmark--road .rb-landmark-dot { background: #2563eb; }
+.rb-landmark--road .rb-landmark-lead { background: #93c5fd; }
+.rb-landmark--road .rb-landmark-pill { background: rgba(37, 99, 235, 0.92); }
+
+.rb-landmark--spot .rb-landmark-dot { background: #ea580c; }
+.rb-landmark--spot .rb-landmark-lead { background: #fdba74; }
+.rb-landmark--spot .rb-landmark-pill { background: rgba(234, 88, 12, 0.92); }
+
 /* 路书编辑器：浮动撤销条（最近一次地图加点可秒撤销，不进列表的轻量取消路径） */
 .rb-undo-toast {
   position: absolute;

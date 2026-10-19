@@ -17,6 +17,8 @@ import {
   haversineKm,
   loopCenterBaseVisible,
   loopPlanGate,
+  markerLabel,
+  markerRole,
   matchPlaceName,
   modeLabel,
   normalizePoints,
@@ -45,6 +47,28 @@ test("modeLabel 中文化", () => {
 test("stopLabel 映射停靠类型", () => {
   assert.equal(stopLabel({ stop_type: "charging" }), "充电");
   assert.equal(stopLabel({ stop_type: null }), null);
+});
+
+test("markerRole 与面板模板同序号（含环线/单点）", () => {
+  // 普通模式：首=起点、末=终点、中间=途经（序号用全数组下标，与面板 slice(1,-1) 的 i+1 一致）
+  assert.equal(markerRole(0, 3, false), "起点");
+  assert.equal(markerRole(1, 3, false), "途经1");
+  assert.equal(markerRole(2, 3, false), "终点");
+  assert.equal(markerRole(0, 2, false), "起点");
+  assert.equal(markerRole(1, 2, false), "终点");
+  assert.equal(markerRole(0, 1, false), "起点");   // 只有起点时不冒出一个"终点"
+  // 环线模式：首=环形起点，其余都是途经（与面板 slice(1) 的 i+1 一致）
+  assert.equal(markerRole(0, 3, true), "环形起点");
+  assert.equal(markerRole(1, 3, true), "途经1");
+  assert.equal(markerRole(2, 3, true), "途经2");
+});
+
+test("markerLabel 拼角色与名字，无名字只留角色", () => {
+  assert.equal(markerLabel({ name: "广都" }, 0, 3, false), "起点·广都");
+  assert.equal(markerLabel({ name: " 环湖西路 " }, 1, 3, false), "途经1·环湖西路"); // 去空白
+  assert.equal(markerLabel({ name: "" }, 1, 3, false), "途经1");              // 不留空破折号
+  assert.equal(markerLabel(null, 0, 1, false), "起点");
+  assert.equal(markerLabel({ name: "都江堰" }, 0, 2, true), "环形起点·都江堰");
 });
 
 test("normalizePoints snake→camel 且标记有/无坐标", () => {

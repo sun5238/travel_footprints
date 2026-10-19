@@ -4,9 +4,14 @@ from __future__ import annotations
 
 from travel.corridor import (
     adaptive_corridor,
+    buffer_from_bbox,
     buffer_km_for,
     corridor_bbox,
+    line_corridor,
+    loop_bbox,
+    loop_corridor,
     near_edge,
+    radius_from_bbox,
     should_widen,
     straight_distance_km,
 )
@@ -31,6 +36,28 @@ def test_corridor_bbox_contains_and_expands():
     # buffer 越大框越大
     s2, w2, n2, e2 = corridor_bbox([CD, YA], 40.0)
     assert s2 <= s and n2 >= n and w2 <= w and e2 >= e
+
+
+def test_bbox_buffer_roundtrip():
+    """`buffer_from_bbox` / `radius_from_bbox` 必须是 corridor_bbox / loop_bbox 的**精确逆**：
+    收敛循环只把框交给 build 回调，带状裁剪要靠它把 buffer 反解回来——反解偏差会直接让
+    多边形与走廊框错位（要么切掉路网，要么白裁）。"""
+    for pts, buf in ([[CD, YA], 15.0], [[CD, YA], 40.0], [[CD], 15.0], [[CD, (30.61, 104.01)], 15.0]):
+        assert abs(buffer_from_bbox(pts, corridor_bbox(pts, buf)) - buf) < 1e-9
+    for rad in (5.0, 25.0, 160.0):
+        assert abs(radius_from_bbox(loop_bbox(CD, rad)) - rad) < 1e-9
+
+
+def test_corridor_descriptors_are_plain_data():
+    """几何描述要能直接进 spec.json（JSON 可序列化）；buffer 运算留给建图子进程。"""
+    import json
+
+    line = line_corridor([CD, YA], 15.0)
+    assert line == {"points": [[CD[0], CD[1]], [YA[0], YA[1]]], "buffer_km": 15.0}
+    assert json.loads(json.dumps(line)) == line
+    loop = loop_corridor(CD, 25.0)
+    assert loop == {"anchor": [CD[0], CD[1]], "radius_km": 25.0}
+    assert json.loads(json.dumps(loop)) == loop
 
 
 def test_near_edge_and_should_widen():

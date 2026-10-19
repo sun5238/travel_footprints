@@ -56,7 +56,10 @@ def test_route_plan_stateless_profile(client_with_graph, monkeypatch):
     assert set(data) == {
         "profile", "climbs", "total_km", "ascent_m", "avg_slope_pct", "max_slope_pct", "difficulty",
         "quality",
+        # 沿途关键点（主要街道 + 地标景点），供地图标注；见 store._key_landmarks_for
+        "landmarks",
     }
+    assert data["landmarks"] == []  # 本 fixture 的图没有路名、也没挂侧车 → 空列表（不是 None）
     assert data["total_km"] > 0
     assert data["profile"][0]["d_km"] == 0.0
     assert all(p["ele"] is None for p in data["profile"])  # 打桩 → 无高程

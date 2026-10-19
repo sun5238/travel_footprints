@@ -61,6 +61,41 @@ def loop_bbox(anchor: tuple[float, float], radius_km: float) -> tuple[float, flo
     return (anchor[0] - dlat, anchor[1] - dlng, anchor[0] + dlat, anchor[1] + dlng)
 
 
+# ---------- 外接框 → 走廊几何（建图子进程据此做带状裁剪，见 packbuild.corridor_polygon）----------
+#
+# 收敛循环 ``adaptive_corridor`` 只把**外接框**交给 build 回调，而带状多边形还需要原始的
+# buffer/radius。二者的换算只走 ``_degs`` 的纬向一支（``dlat = km / _KM_PER_DEG``，与纬度
+# 无关），故可精确反解——下面的逆函数与 ``corridor_bbox``/``loop_bbox`` 是一对，改动其一
+# 必须同步另一个（test_corridor 有往返测试守着）。
+
+def buffer_from_bbox(points: list[tuple[float, float]], bbox: tuple[float, float, float, float]) -> float:
+    """``corridor_bbox(points, buf)`` 的逆：从外接框反解出当时的 buffer(km)。"""
+    s, _w, n, _e = bbox
+    lats = [p[0] for p in points]
+    span = (max(lats) - min(lats)) if lats else 0.0
+    return max(0.0, (n - s - span) / 2.0 * _KM_PER_DEG)
+
+
+def radius_from_bbox(bbox: tuple[float, float, float, float]) -> float:
+    """``loop_bbox(anchor, radius)`` 的逆：从外接框反解出半径(km)。"""
+    s, _w, n, _e = bbox
+    return (n - s) / 2.0 * _KM_PER_DEG
+
+
+def line_corridor(points: list[tuple[float, float]], buffer_km: float) -> dict:
+    """O-D（或单点）走廊的**几何描述**：纯数据，交给建图子进程 buffer 成带状多边形。
+
+    这里不做 buffer 运算——shapely 只在构建期依赖（backend/.pylibs），落不到运行期的
+    ``corridor.py`` 里；实际成形的在子进程（见 packbuild.corridor_polygon）。
+    """
+    return {"points": [[la, ln] for la, ln in points], "buffer_km": float(buffer_km)}
+
+
+def loop_corridor(anchor: tuple[float, float], radius_km: float) -> dict:
+    """环线走廊的几何描述（锚点 + 半径 → 圆盘）。"""
+    return {"anchor": [anchor[0], anchor[1]], "radius_km": float(radius_km)}
+
+
 def near_edge(lat: float, lng: float, bbox: tuple[float, float, float, float], margin_km: float = _EDGE_MARGIN_KM) -> bool:
     """点是否贴近（margin 内）某条走廊边界。"""
     s, w, n, e = bbox

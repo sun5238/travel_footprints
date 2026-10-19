@@ -10,11 +10,14 @@ osmium 按 bbox 裁 → pyrosm 抽 highway → 组装成 CSR 数组图。pyrosm 
 from __future__ import annotations
 
 import json
+import math
 import tempfile
 from pathlib import Path
 from typing import Any, Mapping
 
 from . import osmium_tool
+from .corridor import _KM_PER_DEG  # 与 corridor._degs 共用同一换算，多边形才会和走廊框对齐
+from .poi_sidecar import PoiSidecar  # 顶层只 import stdlib，pyrosm 在 build_sidecar 内惰性导入
 from .routing import RouteEdge, RoutingGraph, haversine_km
 
 # OSM highway 标签 → 路由类别（与 routing._BASE_WEIGHT 对齐）。
@@ -78,7 +81,10 @@ _SURFACE_RAW = {"ground", "dirt", "earth", "mud", "sand", "grass", "unpaved",
 _SMOOTH_BAD = {"bad", "horrible", "very_horrible", "impassable"}
 
 # 建边循环里要取的 OSM 标签列（tags_to_keep 与之对齐）。
+# name 只为**标注**（"这段走的是哪条街"），不参与路由/评分；它搭的是同一次扫描顺带取，
+# 不额外增加建图成本。
 _EDGE_TAG_COLUMNS = (
+    "name",
     "oneway", "surface", "smoothness", "tracktype", "width", "maxspeed", "lit",
     "lanes", "sidewalk", "segregated", "bicycle", "foot", "access", "motor_vehicle",
     "bicycle_road", "bridge", "tunnel", "junction", "service", "path", "cycleway",
@@ -192,53 +198,133 @@ def pbf_to_graph(pbf_path: Path, bbox: tuple[float, float, float, float] | None 
     return pbf_to_graph_multi([Path(pbf_path)], bbox=bbox)
 
 
-def pbf_to_graph_multi(
+def corridor_polygon(shape: dict[str, Any]) -> dict[str, Any]:
+    """走廊几何描述（``corridor.line_corridor`` / ``loop_corridor``）→ WGS84 GeoJSON 多边形。
+
+    为什么在**构建期**成形：buffer 要 shapely，而 shapely 只随 pyrosm/geopandas 装在
+    ``backend/.pylibs``（构建期依赖），运行期的 ``corridor.py`` 不能依赖它——所以父进程
+    只传"折线 + buffer"这种纯数据，成形发生在建图子进程里。
+
+    经纬度不是等距坐标：先把 x 按中心纬度 ``cos`` 收缩成近似等距平面，buffer 完再变回来
+    （走廊跨度几十~几百 km 内误差可忽略）。``quad_segs`` 给足圆角分辨率，免得圆帽被切成
+    多边形后把路口切掉。
+    """
+    try:
+        from shapely.affinity import scale  # type: ignore[import-untyped]
+        from shapely.geometry import LineString, Point, mapping  # type: ignore[import-untyped]
+    except ImportError as exc:
+        raise ValueError(
+            "走廊多边形裁剪需要 shapely（构建时依赖）："
+            "python3 -m pip install --target backend/.pylibs -r backend/requirements-build.txt"
+        ) from exc
+
+    if "anchor" in shape:
+        lat, lng = float(shape["anchor"][0]), float(shape["anchor"][1])
+        geom = Point(lng, lat)
+        reach_km = float(shape["radius_km"])
+    else:
+        pts = [(float(p[1]), float(p[0])) for p in shape["points"]]  # (lat,lng) → (lng,lat)
+        geom = LineString(pts) if len(pts) >= 2 else Point(pts[0])
+        reach_km = float(shape["buffer_km"])
+
+    coslat = max(math.cos(math.radians(geom.centroid.y)), 1e-6)
+    band = scale(geom, xfact=coslat, origin=(0.0, 0.0)).buffer(reach_km / _KM_PER_DEG, quad_segs=16)
+    poly = scale(band, xfact=1.0 / coslat, origin=(0.0, 0.0))
+    return {
+        "type": "FeatureCollection",
+        "features": [{"type": "Feature", "properties": {}, "geometry": mapping(poly)}],
+    }
+
+
+def clip_pbfs_multi(
     pbfs: list[Path],
     bbox: tuple[float, float, float, float] | None = None,
     *,
     workdir: Path | None = None,
-) -> RoutingGraph:
-    """读**一个或多个** OSM PBF → **一张无缝单图**。
+    polygon: dict[str, Any] | None = None,
+) -> tuple[Path, tuple[float, float, float, float] | None]:
+    """把一/多块 PBF 裁成**一份**可读文件 → ``(read_path, py_bbox)``。
 
-    ``bbox`` 为 pyrosm 口径 ``(minlon, minlat, maxlon, maxlat)``。
+    ``bbox`` 为 pyrosm 口径 ``(minlon, minlat, maxlon, maxlat)``；``polygon`` 为 WGS84
+    GeoJSON（见 :func:`corridor_polygon`），给了就优先按**多边形**裁而不是按 bbox。
+    返回的 ``py_bbox`` 是**仍需交给 pyrosm 过滤**的框——已裁好时为 ``None``。
 
-    多 PBF（跨省走廊）：先各自按 bbox ``osmium extract --strategy=complete_ways`` 裁剪，
-    再 ``osmium merge`` 成一份 → 建单图（PBF 级归并，无接缝）。缺 osmium 或跨块未给
-    bbox → ``ValueError``。单 PBF：有 osmium 时也先裁（让 pyrosm 只读小文件，提速）。
+    多 PBF（跨省走廊）：先各自 ``osmium extract --strategy=complete_ways`` 裁剪，再
+    ``osmium merge`` 成一份（PBF 级归并，无接缝）。跨块未给 bbox → ``ValueError``。
+    单 PBF：有 osmium 时也先裁（让 pyrosm 只读小文件，提速）。
 
-    提速要点：``keep_metadata=False`` 去时间戳三列；``tags_to_keep`` 只要用到的列；
-    ``custom_filter`` 在解析期只留映射的 highway 取值——**必须显式 ``filter_type="keep"``**
-    （本仓 pyrosm 里纯 dict 过滤默认 ``exclude``，不加会保留反选、静默毁图）。
+    单独抽出来是给**建图子进程**用的：它要在同一张裁片上顺手抽 POI 侧车（见
+    ``graphbuild_worker``），不能只拿得到图。
+
+    多边形是**纯提速**手段：缺 osmium 时静默退回 bbox 路径（慢但不失败）——"建不出图"和
+    "建得慢"必须区分开，前者会让整条路线规划直接报无路网。
     """
     paths = [Path(p) for p in pbfs]
     if not paths:
         raise ValueError("无 PBF 可建图")
+    multi = len(paths) > 1
+    has_osmium = osmium_tool.available()
+    if multi and not has_osmium:
+        raise ValueError("跨多个 PBF 建图需要 osmium（osmium-tool）：brew install osmium-tool")
+
     read_path = paths[0]
     py_bbox = bbox
-    if len(paths) > 1 or (bbox is not None and osmium_tool.available()):
+    wd = workdir or (Path(tempfile.gettempdir()) / "tf_osmium")
+    clipped: list[Path] | None = None
+    if polygon is not None and has_osmium:
+        wd.mkdir(parents=True, exist_ok=True)
+        clipped = [
+            osmium_tool.extract_polygon(p, wd / f"clip_{i}.osm.pbf", polygon)
+            for i, p in enumerate(paths)
+        ]
+    elif multi or (bbox is not None and has_osmium):
         if bbox is None:
             raise ValueError("多 PBF 建图必须给 bbox")
-        if not osmium_tool.available():
-            raise ValueError(
-                "跨多个 PBF 建图需要 osmium（osmium-tool）：brew install osmium-tool"
-            )
-        wd = workdir or (Path(tempfile.gettempdir()) / "tf_osmium")
         wd.mkdir(parents=True, exist_ok=True)
         swne = (bbox[1], bbox[0], bbox[3], bbox[2])  # pyrosm 口径 → (s,w,n,e)
         clipped = [
             osmium_tool.extract(p, wd / f"clip_{i}.osm.pbf", swne) for i, p in enumerate(paths)
         ]
+    if clipped is not None:
         read_path = clipped[0] if len(clipped) == 1 else osmium_tool.merge(clipped, wd / "merged.osm.pbf")
-        py_bbox = None  # 已按 bbox 裁好，无需 pyrosm 再过滤
-    return _osm_to_graph(read_path, py_bbox)
+        py_bbox = None  # 已裁好，无需 pyrosm 再过滤
+    return read_path, py_bbox
+
+
+def pbf_to_graph_multi(
+    pbfs: list[Path],
+    bbox: tuple[float, float, float, float] | None = None,
+    *,
+    workdir: Path | None = None,
+    polygon: dict[str, Any] | None = None,
+) -> RoutingGraph:
+    """读**一个或多个** OSM PBF → **一张无缝单图**（裁剪口径见 :func:`clip_pbfs_multi`）。
+
+    提速要点：``keep_metadata=False`` 去时间戳三列；``tags_to_keep`` 只要用到的列；
+    ``custom_filter`` 在解析期只留映射的 highway 取值——**必须显式 ``filter_type="keep"``**
+    （本仓 pyrosm 里纯 dict 过滤默认 ``exclude``，不加会保留反选、静默毁图）。
+    """
+    read_path, py_bbox = clip_pbfs_multi(pbfs, bbox, workdir=workdir, polygon=polygon)
+    return osm_to_graph(read_path, py_bbox)
 
 
 def build_graph_subprocess(
     pbfs: list[Path],
     bbox: tuple[float, float, float, float] | None,
     workdir: Path | None = None,
-) -> RoutingGraph:
+    *,
+    corridor: dict[str, Any] | None = None,
+) -> tuple[RoutingGraph, PoiSidecar | None]:
     """在**子进程**里建图 → 写二进制 → 父进程读回（隔离 pandas/pyrosm 的内存峰值）。
+
+    ``corridor`` 为走廊几何描述（``corridor.line_corridor`` / ``loop_corridor``）：给定时
+    子进程会把它 buffer 成带状多边形做**多边形裁剪**（比外接矩形少喂 2–3 倍数据）；缺
+    shapely 等构建期依赖时自动退回按 ``bbox`` 矩形裁，不因此建不出图。
+
+    **同时产出 POI 侧车**（``(graph, sidecar)``）：子进程从**同一张裁出来的片**上顺手抽
+    风景/负面要素。这是唯一划算的抽法——pyrosm 不论 bbox 多小都要通扫整个文件，从 107MB
+    省 PBF 抽要 ~22s，从已裁好的 10MB 带片抽只要 ~3.2s。侧车只服务评分，**抽失败不阻断
+    建图**（返回 ``None``，风景维度自然剔除）。
 
     子进程退出即把建图峰值归还 OS；父进程只加载 CSR 数组（~百 MB）。
     失败抛 ``RuntimeError``（调用方按"建不出"处理）。
@@ -252,19 +338,30 @@ def build_graph_subprocess(
 
     tmp = Path(tempfile.mkdtemp(prefix="tf_graph_"))
     out = tmp / "graph.bin"
+    sidecar_path = tmp / "poi.json"
     spec_path = tmp / "spec.json"
     spec_path.write_text(
         json.dumps({
             "pbfs": [str(p) for p in pbfs],
             "bbox": list(bbox) if bbox else None,
+            "corridor": corridor,
             "workdir": str(workdir) if workdir else None,
             "out": str(out),
+            "sidecar_out": str(sidecar_path),
         }),
         encoding="utf-8",
     )
-    pkg_parent = str(Path(__file__).resolve().parents[1])  # backend/
+    pkg_parent = Path(__file__).resolve().parents[1]  # backend/
     env = dict(os.environ)
-    env["PYTHONPATH"] = pkg_parent + os.pathsep + env.get("PYTHONPATH", "")
+    # 子进程要同时看到三处：包根（backend/）、**构建期依赖**（backend/.pylibs，pyrosm
+    # 只装在这里——运行时依赖在仓库根的 .pylibs，见 scripts/build-*.sh 的 `.:.pylibs`），
+    # 以及父进程运行时的 PYTHONPATH。后者可能是**相对路径**（run.sh 的 `.:../.pylibs`
+    # 是相对 backend/ 的），子进程虽继承 cwd 本可解析，但一旦 cwd 不同就错位，故绝对化。
+    search = [str(pkg_parent), str(pkg_parent / ".pylibs")]
+    for entry in env.get("PYTHONPATH", "").split(os.pathsep):
+        if entry:
+            search.append(str(Path(entry).expanduser().resolve()))
+    env["PYTHONPATH"] = os.pathsep.join(search)
     try:
         proc = subprocess.run(
             [sys.executable, "-m", "travel.graphbuild_worker", str(spec_path)],
@@ -272,21 +369,23 @@ def build_graph_subprocess(
         )
         if proc.returncode != 0 or not out.exists():
             raise RuntimeError(f"建图子进程失败：{(proc.stderr or '').strip()[-400:]}")
-        return load_graph_binary(out)
+        # 侧车缺失不是失败：风景维度会自然剔除（见 build_sidecar 调用处）。
+        return load_graph_binary(out), PoiSidecar.load(sidecar_path)
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError("建图子进程超时") from exc
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _osm_to_graph(pbf_path: Path, bbox: tuple[float, float, float, float] | None) -> RoutingGraph:
+def osm_to_graph(pbf_path: Path, bbox: tuple[float, float, float, float] | None) -> RoutingGraph:
     """pyrosm 读一个 PBF（可选 bbox）→ RoutingGraph。"""
     try:
         import pyrosm  # type: ignore[import-not-found]  # noqa: F401  (构建时依赖，惰性导入)
     except ImportError as exc:
         raise ValueError(
-            "构建路网包需要 pyrosm（构建时依赖）："
-            "pip install --target .pylibs -r backend/requirements-build.txt"
+            "构建路网图需要 pyrosm（构建时依赖）："
+            "python3 -m pip install --target backend/.pylibs -r backend/requirements-build.txt"
+            "（或在仓库根跑 ./scripts/build-tiles.sh 让其自动装）"
         ) from exc
 
     osm = pyrosm.OSM(
@@ -343,6 +442,7 @@ def _graph_from_frames(nodes_df: Any, net: Any) -> RoutingGraph:
     safe_cols = [(c, cols[c]) for c in _SAFETY_KEYS]
     surf_col, smooth_col, track_col = cols["surface"], cols["smoothness"], cols["tracktype"]
     one_col = cols["oneway"]
+    name_col = cols["name"]
 
     for k in range(n):
         category = cat_list[k]
@@ -359,12 +459,13 @@ def _graph_from_frames(nodes_df: Any, net: Any) -> RoutingGraph:
         sc = surface_code(surf_col[k], smooth_col[k], track_col[k])
         sf = safety_code(category, tags)
         oneway = _norm_tag(one_col[k])
+        road_name = _norm_tag(name_col[k])  # 空串 → None；名字保留 OSM 原样（只去空白）
         if oneway in _ONE_WAY_REVERSE:
-            graph.add_edge(b, RouteEdge(a, distance_m, category, sc, sf))
+            graph.add_edge(b, RouteEdge(a, distance_m, category, sc, sf, road_name))
         elif oneway in _ONE_WAY_FORWARD:
-            graph.add_edge(a, RouteEdge(b, distance_m, category, sc, sf))
+            graph.add_edge(a, RouteEdge(b, distance_m, category, sc, sf, road_name))
         else:
-            graph.add_edge(a, RouteEdge(b, distance_m, category, sc, sf))
-            graph.add_edge(b, RouteEdge(a, distance_m, category, sc, sf))
+            graph.add_edge(a, RouteEdge(b, distance_m, category, sc, sf, road_name))
+            graph.add_edge(b, RouteEdge(a, distance_m, category, sc, sf, road_name))
     graph.finalize()
     return graph

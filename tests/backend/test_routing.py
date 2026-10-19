@@ -485,3 +485,48 @@ def test_a_star_raises_budget_exceeded_not_straight_line():
         _a_star(g, 0, 2, "cycling", "balanced", None, max_expansions=1)
     # 继承 ValueError → API 走 400（而非 500），且与"不可达"(None) 区分
     assert issubclass(AStarBudgetExceeded, ValueError)
+
+
+# ---------- 路名：CSR 去重表 + 二进制往返 ----------
+
+def test_edge_name_interned_and_roundtrips_through_binary(tmp_path):
+    """路名靠去重表存下标（同一条路切成多段极易重名），且必须能过子进程二进制往返。
+
+    这是"沿途主要街道"标注的数据来源：父进程读回的图若丢了名字，标注就只剩空白。
+    """
+    from travel.routing import dump_graph_binary, load_graph_binary
+
+    g = RoutingGraph()
+    for nid, (lat, lng) in enumerate([(30.0, 100.0), (30.0, 100.01), (30.0, 100.02)]):
+        g.add_node(nid, lat, lng)
+    g.add_edge(0, RouteEdge(1, 1000.0, "secondary", name="人民南路"))
+    g.add_edge(1, RouteEdge(0, 1000.0, "secondary", name="人民南路"))
+    g.add_edge(1, RouteEdge(2, 1000.0, "residential", name="人民南路"))  # 同名 → 复用同一表项
+    g.add_edge(2, RouteEdge(1, 1000.0, "residential"))
+    g.finalize()
+    assert g._names == ["人民南路"]  # 去重：三条命名边只占一条表项
+
+    back = load_graph_binary(dump_graph_binary(g, tmp_path / "g.bin"))
+    names = {(e.target, e.name) for e in back.adj[1]}
+    assert (0, "人民南路") in names
+    assert (2, "人民南路") in names
+    assert [e.name for e in back.adj[2]] == [None]  # 无名边 → None，不是空串
+    assert back._names == ["人民南路"]
+
+
+def test_binary_rejects_version_mismatch(tmp_path):
+    """格式改了就要能被明确拒掉，而不是按错位字节读出一张乱图。"""
+    from travel.routing import _BIN_MAGIC, dump_graph_binary, load_graph_binary
+
+    p = tmp_path / "g.bin"
+    dump_graph_binary(_greenway_graph(), p)
+    raw = bytearray(p.read_bytes())
+    assert raw[:4] == _BIN_MAGIC
+    # 把 header 里的版本号 2 改成 1（等长替换，不动其余字节、不改 header 长度）
+    j = raw.index(b'"v":') + 4
+    while raw[j : j + 1] == b" ":
+        j += 1
+    raw[j] = ord("1")
+    p.write_bytes(bytes(raw))
+    with pytest.raises(ValueError, match="版本不符"):
+        load_graph_binary(p)

@@ -69,9 +69,9 @@ def test_uncovered_builds_corridor_in_memory_no_persist(data_root: Path, monkeyp
     built = {"n": 0}
     monkeypatch.setattr(pbfstore, "covers", lambda *a, **k: [Path("/fake/x.osm.pbf")])
 
-    def fake_multi(pbfs, bbox=None, workdir=None):
+    def fake_multi(pbfs, bbox=None, workdir=None, **kwargs):
         built["n"] += 1
-        return _far_graph()
+        return _far_graph(), None
 
     monkeypatch.setattr(packbuild, "build_graph_subprocess", fake_multi)
     archive = Archive(data_root, routing_graph=_city_graph())
@@ -93,7 +93,7 @@ def test_uncovered_rebuilds_after_release(data_root: Path, monkeypatch):
     """释放后再取 → 重新建（进程内不落盘，无跨会话缓存）。"""
     built = {"n": 0}
     monkeypatch.setattr(pbfstore, "covers", lambda *a, **k: [Path("/fake/x.osm.pbf")])
-    monkeypatch.setattr(packbuild, "build_graph_subprocess", lambda *a, **k: built.__setitem__("n", built["n"] + 1) or _far_graph())
+    monkeypatch.setattr(packbuild, "build_graph_subprocess", lambda *a, **k: built.__setitem__("n", built["n"] + 1) or (_far_graph(), None))
     archive = Archive(data_root, routing_graph=_city_graph())
     try:
         pts = [{"lat": 23.1, "lng": 113.3}, {"lat": 23.2, "lng": 113.4}]
@@ -105,14 +105,89 @@ def test_uncovered_rebuilds_after_release(data_root: Path, monkeypatch):
     finally:
         archive.close()
 
+def test_adopt_corridor_replaces_graph_sidecar_and_shape_together(data_root: Path):
+    """图 / POI 侧车 / 走廊几何必须**一起**换：建图失败时保留原来那一组，绝不拆开。
+
+    拆开的后果：新图配旧侧车 → 给出一条与该图不符的风景分；新图配旧走廊几何 →
+    下一次缓存判定按错误的覆盖范围命中，取回一张不连通的图（既不报错、也无从察觉）。
+    """
+    from travel.poi_sidecar import PoiSidecar
+
+    old_poi = PoiSidecar({"features": []})
+    old_shape = {"points": [[23.1, 113.3], [23.2, 113.4]], "buffer_km": 15.0}
+    archive = Archive(data_root, routing_graph=_city_graph())
+    archive._poi_sidecar = old_poi
+    archive._corridor_shape = old_shape
+    try:
+        new_shape = {"points": [[30.0, 100.0], [30.1, 100.1]], "buffer_km": 20.0}
+        archive._adopt_corridor((_far_graph(), None, new_shape))  # 新建成功，但没抽出侧车
+        assert archive._poi_sidecar is None      # 旧侧车跟着旧图一起走
+        assert archive._corridor_shape is new_shape
+        assert archive._routing_graph is not None and 10 in archive._routing_graph.nodes
+
+        archive._poi_sidecar = old_poi
+        before = archive._routing_graph
+        assert archive._adopt_corridor(None) is before  # 建不出 → 原组保留
+        assert archive._poi_sidecar is old_poi
+        assert archive._corridor_shape is new_shape
+    finally:
+        archive.close()
+
+
+def test_release_clears_graph_and_sidecar_together(data_root: Path):
+    """离开编辑器释放时必须两个一起清：孤儿侧车既没有配套的图，又会在常驻进程里占着。"""
+    from travel.poi_sidecar import PoiSidecar
+
+    archive = Archive(data_root, routing_graph=_city_graph())
+    archive._poi_sidecar = PoiSidecar({"features": []})
+    try:
+        archive.release_routing_graph()
+        assert archive._routing_graph is None
+        assert archive._poi_sidecar is None
+    finally:
+        archive.close()
+
+
+def test_corridor_hit_rejects_points_outside_the_band(data_root: Path):
+    """带裁回归：走廊是**带状**的，外接矩形的角上没有路，不能凭 bbox 判"已覆盖"。
+
+    实测故障：先规划 成都→都江堰（斜向大走廊），紧接着规划 天府广场→龙泉驿——两点都
+    落在前者的 bbox 内、却都在带外，于是被判"已覆盖"，取回一张不连通的图，引擎算不出路
+    → 静默退化成两点直线（21.8km、time_min=0，从响应上很难看出错）。
+    """
+    from travel.corridor import line_corridor
+
+    # 一张"节点框很大"的图：模拟带状裁出来的图——节点 bbox 仍是外接矩形
+    g = RoutingGraph()
+    g.add_node(1, 30.2, 103.3)
+    g.add_node(2, 31.4, 104.5)
+    g.add_edge(1, RouteEdge(2, 1000.0, "tertiary"))
+    g.add_edge(2, RouteEdge(1, 1000.0, "tertiary"))
+
+    archive = Archive(data_root, routing_graph=g)
+    # 产出这张图的走廊：一条从东北到西南的斜带（buffer 15km）
+    archive._corridor_shape = line_corridor([(30.99, 103.61), (30.51, 104.09)], 15.0)
+    try:
+        # 矩形东北角：在 bbox 内，但离带子约 58km —— 旧判据会误判成"已覆盖"
+        corner = [{"lat": 31.10, "lng": 104.20}, {"lat": 31.12, "lng": 104.22}]
+        assert _covers_bbox(graph_bbox(g), _pts_bbox([(31.10, 104.20), (31.12, 104.22)]))
+        assert archive.graph_ready_for(corner) is False
+
+        # 带子上的两点：真的覆盖，仍应命中（别把修复做成"永远不命中"）
+        on_band = [{"lat": 30.99, "lng": 103.61}, {"lat": 30.75, "lng": 103.85}]
+        assert archive.graph_ready_for(on_band) is True
+    finally:
+        archive.close()
+
+
 def test_single_anchor_loop_builds_loop_corridor(data_root: Path, monkeypatch):
     """单锚点环线（无途经点）此前会回退当前图；现应按环线外接框建走廊图。"""
     calls = {}
     monkeypatch.setattr(pbfstore, "covers", lambda *a, **k: [Path("/fake/x.osm.pbf")])
 
-    def fake_multi(pbfs, bbox=None, workdir=None):
+    def fake_multi(pbfs, bbox=None, workdir=None, **kwargs):
         calls["bbox"] = bbox
-        return _far_graph()
+        return _far_graph(), None
 
     monkeypatch.setattr(packbuild, "build_graph_subprocess", fake_multi)
     archive = Archive(data_root, routing_graph=_city_graph())

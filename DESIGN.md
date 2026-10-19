@@ -104,7 +104,9 @@ travel_data/
   - **走廊包（面向起终点对，不是面向路线）**：为一条行程临时构建——用户输入起终点 + 途经点后，以 geodesic(起终点)/途经点折线为中线的两侧 buffer（默认 ~10-15km，山区可调大）粗走廊内拉 `highway` 建单图，算完可弃或缓存。**破"先有路线才有走廊"的循环**：走廊只依赖起终点，不依赖最终路线；规划后若路线贴着走廊边（最近距 < 阈值），沿已规划路线扩围重拉一次，两轮内收敛。跨市/跨省/小众目的地的长途均走此形态（成都→雅安、成都→西安），而不是升省级/全国级。
   - **省级 extract 仅作"可复用"可选项**：跨地级市路线频繁时，下省级 extract（~150MB）一次、区内任意线路复用；评估按"单次构建成本 vs 复用频次"，默认先走廊包。
 - **多包不拼接**：跨省走 `osmium merge` 在 **PBF 数据层**归并成一份再建**单图**；不做"图级合并"（多图节点 id 硬拼，接缝易断），明确不做。
-- **走廊运行期已接入**：`corridor.py` + `Archive._ensure_corridor_graph` —— 当前图不覆盖起终点走廊时，按矩形走廊 bbox 自动建图；自适应 buffer（`max(15km, 0.25×直线距离)`）+ 有界收敛（贴边/失败则翻倍重拉，≤2 轮，仍不收敛标 `corridor-limited`）。单锚点环线按「锚点 ± 半径」外接框建图。
+- **走廊运行期已接入**：`corridor.py` + `Archive._ensure_corridor_graph` —— 当前图不覆盖起终点走廊时自动建图；自适应 buffer（`max(15km, 0.25×直线距离)`）+ 有界收敛（贴边/失败则翻倍重拉，≤2 轮，仍不收敛标 `corridor-limited`）。单锚点环线按「锚点 ± 半径」建图。
+- **裁剪用带状多边形，不是外接矩形**：斜向走廊的外接矩形冗余可达 2–3 倍（实测成都→都江堰：矩形 9261km² vs 走廊带 3490km²，两角离路线 60km 而 buffer 仅 18km）。故收敛循环给出的**框**只用于判覆盖/贴边，实际裁剪由 `osmium extract -p <走廊带 GeoJSON>` 完成——建图 6.8s→4.7s、图节点 696k→434k，**算出里程完全一致**。带宽多边形需要 shapely，而它只随 pyrosm 装在 `backend/.pylibs`（构建期），故父进程只传「折线+buffer」纯数据，成形发生在建图子进程内（`packbuild.corridor_polygon`）。**多边形是纯提速手段**：缺 osmium/shapely 时静默退回矩形裁剪——性能回退可接受，建不出图不行。
+- **POI 侧车随走廊图一起建，没有独立产物**：骑行质量评分的「③风景与环境」要 POI 侧车（`poi_sidecar.py`）。它**不再是** `regions/<id>/poi.json` 那种持久产物——那样的代价是「没人构建它 → 静默剔除风景维度」，且一旦载入就 latch 在常驻进程里。现在由建图子进程从**同一张裁好的走廊片**顺手抽出，与 `graph.bin` 一起回父进程，`Archive._adopt_corridor` **成对**替换 `_routing_graph` + `_poi_sidecar`，`release_routing_graph()` 两个一起清。**必须复用那张带片的唯一原因**：pyrosm 不论 bbox 多小都通扫整个输入文件——从 107MB 省 PBF 抽要 ~22s，从 10MB 带片抽只要 ~3.2s（参考走廊冷建图 4.7s→8.0s）。侧车只服务评分，**抽取失败只让风景维度剔除，绝不阻断建图**；其声明 bbox 必须是**走廊矩形**（不是带多边形），否则 `aligned_with` 的覆盖判断在说谎。
 - **取数策略：只用本地 PBF 源（全离线）**（`region_acquirers.py` 的 `GeofabrikPbfSource`）：
   - **本地 PBF 源**：用户自取的省级 extract 放 `pbf/` 下 → 扫 header bbox 定位 → 切矢量底图瓦片。**路网图不预建**（规划时按需在子进程建，见 §7.2 产物 1）。
   - **运行期不联网、不自动下载**：本地无覆盖该区域的 PBF → 提示去设置页手动下载（在线 OSM 栅格仅为编辑器可选底图，见 §7.5）。
@@ -119,7 +121,7 @@ travel_data/
 
 ### 7.2 一份 PBF 三份产物
 一份本地区域 PBF 供**两类**消费（不再有预建的路网包产物）：
-- **产物 1 · RoutingGraph（**进程内，不落盘**）**：`pyrosm` 抽 highway → **CSR 并列数组图**，A\* 算路用。**改为规划时按需构建**：按起终点（或环线锚点）矩形走廊算 bbox → `osmium extract`（可选多块 `merge`）裁 → **子进程**建图（隔离 pandas/pyrosm 内存峰值）→ 二进制回传父进程。图只活在一个 `Archive` 进程内，**离开编辑器 / 切城市即释放**；重复规划命中进程内缓存，不同区域重建。边带 category + 路面/路权码（driving/cycling/walking 运行时按 `_BASE_WEIGHT[mode][cat]` 过滤）。
+- **产物 1 · RoutingGraph（**进程内，不落盘**）**：`pyrosm` 抽 highway → **CSR 并列数组图**，A\* 算路用。**改为规划时按需构建**：按起终点（或环线锚点）算走廊带 → `osmium extract -p` 多边形裁剪（退化为 `-b` 矩形，多块走 `merge`）→ **子进程**建图（隔离 pandas/pyrosm 内存峰值）→ 二进制回传父进程。图只活在一个 `Archive` 进程内，**离开编辑器 / 切城市即释放**；重复规划命中进程内缓存，不同区域重建。边带 category + 路面/路权码（driving/cycling/walking 运行时按 `_BASE_WEIGHT[mode][cat]` 过滤）。
 - **产物 2 · 矢量底图（多区域并集）**：`tilemaker` 切矢量瓦片，后端 `TileRouter`（`tileserver.py`）按 bbox **并集路由** `/api/tiles/{z}/{x}/{y}`——未覆盖返回 **204**（MapLibre 当空层）。容器取 `.pmtiles` 而非 `.mbtiles`（单文件、Range 请求）。**两档**：低档省全域 **z0–10 持久**（`regions/<province>_low.pmtiles`，`regions/index.json` 登记）；高档 **0.5° 网格格 z11–16** 会话临时（`tmp/tiles_hi/<cell>.pmtiles`，**退出/启动即清**、设会话内软上限 LRU 驱逐）。tilemaker 运行期注意：**`maxzoom <= basezoom`**（硬约束，故本档 `basezoom=16`）；`maxzoom` 覆盖靠生成临时 config（无 CLI）。重建贵（切片数分钟）→ 落盘/缓存。**路由热更**：`TileRouter` 除 manifest/legacy 外还盯 `tmp/tiles_hi/` **目录 mtime**——新切的格无需重启/无需 manifest 变动即可见。切片核心唯一实现 `tilebuild.slice_low_and_high`（低档+高档，`/api/tiles/ensure`、`/api/pbf/download`、`_ensure_vector_tiles` 共用）。**M3 新做**。
 - **产物 3 · PBF 地名索引（内存）**：扫 PBF 抽带 `name=` 要素（数十万级）建内存索引，"输入地名→坐标"零联网零外发，是 §11"在线地理编码"的**离线等价替代**。重建便宜（扫 PBF 抽 name 数秒）→ **只在内存**，App 启动时由已落盘 PBF 重建，不落盘。**M3 新做**。
 

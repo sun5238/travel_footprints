@@ -113,6 +113,23 @@ export function stopLabel(p) {
   return p && p.stop_type ? STOP_TYPE_LABELS[p.stop_type] || p.stop_type : null;
 }
 
+// 点位角色文案。**序号必须与面板模板逐字对齐**（app.js 的起点/途经/终点三行）：
+// 非环线面板渲染 points.slice(1,-1)、第 i 项写"途经 i+1"；环线渲染 points.slice(1)，
+// 同样写"途经 i+1"。两者换算到全数组下标都是 index，故这里直接用 index。
+export function markerRole(index, total, loopMode) {
+  if (loopMode) return index === 0 ? "环形起点" : `途经${index}`;
+  if (index === 0) return "起点";
+  if (index === total - 1) return "终点";
+  return `途经${index}`;
+}
+
+// 地图浮标文案："起点·广都"；未命名时只留角色（不留一个空的破折号）。
+export function markerLabel(point, index, total, loopMode) {
+  const role = markerRole(index, total, loopMode);
+  const name = ((point && point.name) || "").trim();
+  return name ? `${role}·${name}` : role;
+}
+
 // 后端 point → 编辑器点（snake → camel + hasCoords）
 export function normalizePoints(rawPoints) {
   return (rawPoints || []).map((p) => ({

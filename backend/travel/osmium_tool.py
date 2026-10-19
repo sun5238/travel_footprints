@@ -12,9 +12,11 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Any
 
 # bbox 项目统一口径 (south, west, north, east)；osmium -b 要 (minlon,minlat,maxlon,maxlat)。
 _BBOX_TIMEOUT_S = 900
@@ -74,6 +76,29 @@ def extract(
     cmd = [
         _bin(), "extract", "--overwrite", f"--strategy={strategy}",
         "-b", f"{w},{s},{e},{n}", "-o", str(out), str(pbf),
+    ]
+    _run(cmd)
+    return out
+
+
+def extract_polygon(
+    pbf: Path,
+    out: Path,
+    polygon: dict[str, Any],
+    strategy: str = "complete_ways",
+) -> Path:
+    """``osmium extract`` 按**多边形**裁一块（``polygon`` 为 WGS84 GeoJSON 对象）。
+
+    用于走廊带状裁剪：外接矩形对斜向走廊冗余可达 2–3 倍，带状多边形能把喂给 pyrosm 的
+    数据砍掉一半左右。GeoJSON 落成 ``out`` 同目录的临时 ``.geojson``（osmium 靠后缀识别
+    格式），同样用 ``complete_ways`` 补齐跨界 way，不产生缝隙。
+    """
+    out.parent.mkdir(parents=True, exist_ok=True)
+    poly_path = out.with_suffix(".geojson")
+    poly_path.write_text(json.dumps(polygon), encoding="utf-8")
+    cmd = [
+        _bin(), "extract", "--overwrite", f"--strategy={strategy}",
+        "-p", str(poly_path), "-o", str(out), str(pbf),
     ]
     _run(cmd)
     return out

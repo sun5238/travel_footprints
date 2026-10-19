@@ -19,6 +19,8 @@ import {
   gridCellsOf,
   loopCenterBaseVisible,
   loopPlanGate,
+  markerLabel,
+  markerRole,
   modeLabel as rbModeLabel,
   parseLastCity,
   pointsToPayload,
@@ -944,6 +946,9 @@ createApp({
 
     // 海拔剖面 + 爬坡单元：POST /planner/profile（本地 DEM 优先）后绘图。
     const rbElevProfile = ref(null);
+    // 沿途关键点（主要街道段 + 地标景点），随 /planner/profile 一起回来；地图上画成常驻
+    // 胶囊卡片。后端已把条数限死在 ≤5，这里再兜一次——宁可少标，不铺满。
+    const rbLandmarks = ref([]);
     // 海拔剖面坐标轴：横轴=累计距离(km 刻度)，纵轴=海拔(m 刻度)。
     function elevAxes({ W, H, pad, maxX, maxY, minY, sx, sy }) {
       let out = "";
@@ -1125,20 +1130,26 @@ createApp({
       const s = rbEditor.value;
       const line = s.source === "override" ? s.overrideGeo : s.line;
       rbClimbHlIdx.value = null;
+      rbLandmarks.value = [];           // 先清：换线/清线时旧标注不能滞留在图上
+      syncRbLandmarks();
       if (!line || !line.coordinates || line.coordinates.length < 2) {
         rbElevProfile.value = null;
         return;
       }
       await warmRbRoute(); // 异步建图（未就绪则等后台建好），避免规划请求内同步阻塞
       try {
-        rbElevProfile.value = await (await api("/planner/profile", {
+        const resp = await (await api("/planner/profile", {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ line }),
         })).json();
+        rbElevProfile.value = resp;
+        rbLandmarks.value = Array.isArray(resp && resp.landmarks) ? resp.landmarks : [];
       } catch (_e) {
         rbElevProfile.value = null;
+        rbLandmarks.value = [];
       }
+      syncRbLandmarks();
       drawRbClimbHighlight(false); // 剖面/线变更后清掉旧高亮（rbClimbHlIdx 已置 null）
     }
     // 当前选中的路径段 key（点击引擎线上某段 → 高亮并可微调；null=未选）。
@@ -2329,6 +2340,65 @@ createApp({
       return out;
     }
 
+    // 点位浮标：圆点（收事件，拖拽命中）+ 圆角标签（不吃事件，免得挡住地图点击/拖拽）。
+    // 用 DOM 元素而非 symbol 层——浮标要跟着可拖的点走，且要能整组随重建一起销毁。
+    function makeRbMarkerEl(role, text, variant) {
+      const el = document.createElement("div");
+      el.className = `rb-marker rb-marker--${variant}`;
+      const dot = document.createElement("span");
+      dot.className = "rb-marker-dot";
+      const lab = document.createElement("span");
+      lab.className = "rb-marker-label";
+      lab.textContent = text || role;
+      el.append(dot, lab);
+      return el;
+    }
+
+    // 沿途关键点的常驻胶囊卡片（圆点 + 细引线 + 药丸），街道冷色 / 景点暖色。
+    // 用手工 project + move 跟随，而不是 maplibre Marker：靠边时要把卡片**翻到点的左侧**
+    // 才不出框，这个判断每帧随平移缩放重算才准。
+    let rbLandmarkEls = [];
+
+    function positionRbLandmarks() {
+      if (!rbMap) return;
+      const w = rbMap.getContainer().clientWidth;
+      for (const { kp, el } of rbLandmarkEls) {
+        // 单字母变量名避开 p/c/v/m/t/b——test_frontend_fields.py 按"前缀.字段"正则扫源码，
+// 连注释里的示例都算，这里用 pt 就是为了不落进那个模式。
+        const pt = rbMap.project([kp.lng, kp.lat]);
+        el.style.left = `${pt.x}px`;
+        el.style.top = `${pt.y}px`;
+        // 右侧放不下（卡片约 140px）就翻到左边，避免卡在框外看不见
+        el.classList.toggle("rb-landmark--flip", pt.x > w - 150);
+      }
+    }
+
+    function syncRbLandmarks() {
+      if (!rbMap) return;
+      let host = rbMap.getContainer().querySelector(".rb-landmarks");
+      if (!host) {
+        host = document.createElement("div");
+        host.className = "rb-landmarks";
+        rbMap.getContainer().appendChild(host);
+        rbMap.on("move", positionRbLandmarks);  // 平移/缩放只重算坐标，不重建 DOM
+      }
+      for (const { el } of rbLandmarkEls) el.remove();
+      rbLandmarkEls = [];
+      for (const kp of (rbLandmarks.value || []).slice(0, 5)) {
+        if (!kp || kp.lat == null || kp.lng == null || !kp.name) continue;
+        const el = document.createElement("div");
+        el.className = `rb-landmark rb-landmark--${kp.kind === "spot" ? "spot" : "road"}`;
+        const dot = document.createElement("span"); dot.className = "rb-landmark-dot";
+        const lead = document.createElement("span"); lead.className = "rb-landmark-lead";
+        const pill = document.createElement("span"); pill.className = "rb-landmark-pill";
+        pill.textContent = kp.name;
+        el.append(dot, lead, pill);   // 翻面时 flex-direction: row-reverse 自动镜像
+        host.appendChild(el);
+        rbLandmarkEls.push({ kp, el });
+      }
+      positionRbLandmarks();
+    }
+
     function doSyncRbMapPayload(opts = {}) {
       // 真正往 rbMap 上画路径线/标记——必须 style 已 load（addSource 在 style
       // 未就绪时静默失败，rb-line 不进 sources，路径线不画）。由 syncRbMap 在
@@ -2482,11 +2552,19 @@ createApp({
       }
       for (const m of rbMarkers) m.m.remove();
       rbMarkers = [];
-      for (const p of s.points) {
+      const total = s.points.length;
+      for (let i = 0; i < total; i++) {
+        const p = s.points[i];
         if (!p.hasCoords) continue;
         // 仅当对应输入框被选中（active）时该标点才可拖，防误触（需求）。
         const active = rbActivePointId.value === p.id;
-        const marker = new maplibregl.Marker({ draggable: active, color: s.source === "override" ? "#0d9488" : "#2563eb" })
+        // 角色文案（起点/途经N/终点/环形起点）与面板模板逐字对齐，见 logic_routebook.markerRole。
+        const marker = new maplibregl.Marker({
+          element: makeRbMarkerEl(markerRole(i, total, s.loopMode), markerLabel(p, i, total, s.loopMode),
+                                  s.source === "override" ? "override" : "route"),
+          draggable: active,
+          anchor: "center",
+        })
           .setLngLat([p.lng, p.lat])
           .addTo(rbMap);
         const mid = p.id;
@@ -2498,10 +2576,14 @@ createApp({
         rbMarkers.push({ id: p.id, m: marker });
       }
       // 环绕中心标记（环线模式）：橙色，与路径点区分；不可拖（点地图/输入改）。
-      // 查看态隐藏：与面板同规则（会话 latch 已露出，或新建草稿/已改动）。
+      // 查看态隐藏：与面板同规则（会话 latch 已露出，或新建草稿/已改动）——浮标必须继承
+      // 同一条件，否则查看已保存路书时会冒出一个"环绕中心"。
       const lc = s.loopCenter;
       if (s.loopMode && (rbCenterRevealed.value || s.id == null || s.dirty) && lc && lc.hasCoords) {
-        const cm = new maplibregl.Marker({ color: "#f97316" })
+        const cm = new maplibregl.Marker({
+          element: makeRbMarkerEl("环绕中心", "环绕中心", "loop-center"),
+          anchor: "center",
+        })
           .setLngLat([lc.lng, lc.lat])
           .addTo(rbMap);
         rbMarkers.push({ id: "loop-center", m: cm });
@@ -2513,6 +2595,8 @@ createApp({
       // 适配全景（需求 5/6）：仅在 opts.fitViewport 时抢视角（重算/初次加载），
       // 用户拖点/加点后调 fit=false 不抢。
       if (opts.fitViewport) fitRbAll();
+      syncRbLandmarks();  // 本函数不重建关键点（数据来自 /planner/profile），只重新定位；
+                          // 放在 fit 之后，免得用拟合前的旧视角算坐标
       return true;
     }
 
@@ -2837,6 +2921,7 @@ createApp({
       commitRbSegDraft,
       removeRbSeg,
       rbElevProfile,
+      rbLandmarks,
       loadRbElevProfile,
       elevSvgHtml,
       rbQuality,

@@ -4,11 +4,19 @@
 （不抽「沿途补给/设施」——OSM 的 amenity/shop POI 国内覆盖差、无参考价值。）
 
 - **构建**（``build_sidecar``）：pyrosm 只在函数内惰性导入（构建时依赖，运行期不加载）。
-  按两组过滤（风景 / 负面）从 PBF 抽要素，几何简化——面只取**外环**（多边形
-  外环 / Multi* 取最大那个），线取坐标点串，点取经纬；输出一份小 JSON 到
-  ``<数据根>/regions/<id>/poi.json``。
+  按两组过滤（风景 / 负面）抽要素，几何简化——面只取**外环**（多边形外环 / Multi* 取
+  最大那个），线取坐标点串，点取经纬；输出一份小 JSON。
 - **运行期**（``PoiSidecar``）：纯 stdlib 读 JSON + 网格查询，不 import pyrosm/numpy。
   只负责「取附近要素」，点在面内 / 距离判定交给 ``quality.py``。
+
+**生命周期**：侧车不再有独立产物，它**跟着走廊路网图走**——由建图子进程从同一张裁片
+顺手抽出来（``graphbuild_worker._build_sidecar_safe``），随图一起缓存、一起释放（见
+``store.Archive._adopt_corridor`` / ``release_routing_graph``）。所以它的 bbox 是**那条
+走廊的矩形**，而不是某个持久"区域"的范围；换走廊就重抽，离开编辑器就一起没了。
+
+**为什么不做持久产物**：pyrosm 不论 bbox 多小都要通扫整个输入文件，从整块省 PBF（107MB）
+抽一次约 22s；从走廊裁好的带片（10MB）抽只要约 3.2s。既然建图本来就要裁这一刀，捎带抽
+一次是唯一划算的姿势——独立产物反而会引入"忘了构建"这类静默缺数据的问题。
 
 网格：cell_deg 见 ``DEFAULT_CELL_DEG``（≈5.5km），要素按其 bbox 覆盖的所有格登记；
 查询时并集格内索引 + 去重。
@@ -60,7 +68,16 @@ _NEGATIVE_FILTER: dict[str, list[str]] = {
     "amenity": ["waste_basket", "waste_disposal", "waste_transfer_station", "recycling"],
 }
 _ALL_TAG_KEYS = ["leisure", "landuse", "natural", "boundary", "tourism", "waterway",
-                 "amenity", "historic"]
+                 "amenity", "historic", "name"]
+
+
+def _display_name(v: Any) -> str | None:
+    """要素显示名（OSM ``name``）。**不能走 `_norm`**：那个会转小写，英文路名/景区名
+    会被压掉大小写。这里只去首尾空白。空/NaN → None。"""
+    if v is None or (isinstance(v, float) and v != v):
+        return None
+    s = str(v).strip()
+    return s or None
 
 
 def _norm(v: Any) -> str | None:
@@ -213,7 +230,12 @@ def build_sidecar(
             if key in seen:
                 continue
             seen.add(key)
-            features.append({"g": group, "cat": cat, "k": kind, "c": coords})
+            feat = {"g": group, "cat": cat, "k": kind, "c": coords}
+            # 具名要素多存一个显示名——地图标注要用（评分不看它，忽略未知键即向后兼容）。
+            nm = _display_name(tags.get("name"))
+            if nm:
+                feat["n"] = nm
+            features.append(feat)
 
     data = {
         "v": 1,
@@ -276,28 +298,3 @@ class PoiSidecar:
 
     def by_group(self, s: float, w: float, n: float, e: float, group: str) -> list[dict]:
         return [f for f in self.features_in(s, w, n, e) if f["g"] == group]
-
-
-def main(argv: list[str] | None = None) -> None:
-    import argparse
-
-    ap = argparse.ArgumentParser(description="从本地 PBF 构建 POI 侧车（风景/补给/负面）")
-    ap.add_argument("--pbf", required=True, help="OSM PBF 路径")
-    ap.add_argument("--out", required=True, help="输出 poi.json 路径")
-    ap.add_argument("--bbox", default=None, help="可选 south,west,north,east（项目统一口径）")
-    ap.add_argument("--cell-deg", type=float, default=DEFAULT_CELL_DEG, help="网格边长（度）")
-    args = ap.parse_args(argv)
-
-    bbox = tuple(float(x) for x in args.bbox.split(",")) if args.bbox else None
-    if bbox is not None and len(bbox) != 4:
-        raise SystemExit("--bbox 需 4 个数：south,west,north,east")
-    out = build_sidecar(Path(args.pbf), Path(args.out), bbox=bbox, cell_deg=args.cell_deg)
-    data = json.loads(out.read_text(encoding="utf-8"))
-    by_group: dict[str, int] = {}
-    for f in data["features"]:
-        by_group[f["g"]] = by_group.get(f["g"], 0) + 1
-    print(f"POI 侧车写出: {out}  要素 {len(data['features'])}  分组 {by_group}  {out.stat().st_size / 1e6:.2f} MB")
-
-
-if __name__ == "__main__":
-    main()

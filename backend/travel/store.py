@@ -32,7 +32,7 @@ from .routing import (
 )
 from .routebook_pack import read_routebook_zip, write_routebook_zip
 from .poi_sidecar import PoiSidecar
-from .quality import score_route
+from .quality import _min_dist_to_polyline_m, key_landmarks, score_route
 from .config import DEFAULT_TIMEZONE, ensure_layout, resolve_data_root
 from .db import connect
 from .models import (
@@ -159,6 +159,50 @@ def _covers_bbox(outer: tuple[float, float, float, float], inner: tuple[float, f
     return outer[0] <= inner[0] and outer[1] <= inner[1] and outer[2] >= inner[2] and outer[3] >= inner[3]
 
 
+# 走廊命中判定留的余量（km）：请求点擦着带边也认，省一次 5–8s 重建
+_CORRIDOR_MARGIN_KM = 2.0
+
+
+def _corridor_covers(shape: dict | None, points: list[tuple[float, float]]) -> bool:
+    """``points``（(lat,lng)）是否**都落在该走廊内**（``shape`` 见 ``corridor.line_corridor``）。
+
+    **不能只看 bbox**。走廊现在是**带状**的（`osmium extract -p` 多边形裁剪），而图的节点
+    bbox 仍然等于那个外接矩形——矩形四角压根没有路。拿 bbox 判"覆盖"会在角上误命中，
+    取回一张不连通的图，引擎算不出路 → 静默退化成两点直线（`time_min=0`，从响应上很难
+    看出错）。实测：先规划成都→都江堰（斜向大走廊），紧接着规划天府广场→龙泉驿——两点
+    都在前者的 bbox 内、却都在带外，于是拿到一条 21.8km 的"直线路线"。
+    """
+    if shape is None or not points:
+        return False
+    if "anchor" in shape:  # 圆盘（环线）
+        a = shape["anchor"]
+        r = float(shape["radius_km"]) + _CORRIDOR_MARGIN_KM
+        return all(haversine_km(a[0], a[1], la, ln) <= r for la, ln in points)
+    pts = shape.get("points") or []
+    if not pts:
+        return False
+    lim_m = (float(shape["buffer_km"]) + _CORRIDOR_MARGIN_KM) * 1000.0
+    if len(pts) == 1:  # 单点走廊（/nearest-road）：退化成点到点距离
+        return all(haversine_km(pts[0][0], pts[0][1], la, ln) * 1000.0 <= lim_m for la, ln in points)
+    line = [[ln, la] for la, ln in pts]  # [[lat,lng]] → _min_dist_to_polyline_m 要的 [[lng,lat]]
+    return all(_min_dist_to_polyline_m(la, ln, line) <= lim_m for la, ln in points)
+
+
+def _request_points(points: list, loop: dict | None) -> list[tuple[float, float]]:
+    """本次请求里"必须落在走廊内"的点（(lat,lng)）：路线=各途经点；环线=锚点(+环绕中心)。"""
+    if loop is not None:
+        out = [(float(loop["anchor"][0]), float(loop["anchor"][1]))]
+        c = loop.get("center")
+        if c:
+            out.append((float(c[0]), float(c[1])))
+        return out
+    return [
+        (float(p["lat"]), float(p["lng"]))
+        for p in points
+        if p.get("lat") is not None and p.get("lng") is not None
+    ]
+
+
 def _needed_bbox(points: list, loop: dict | None) -> tuple[float, float, float, float] | None:
     """本次规划要覆盖的走廊框（s,w,n,e）；点数不足/无锚点 → None。"""
     from .corridor import buffer_km_for, corridor_bbox, loop_bbox
@@ -207,9 +251,13 @@ class Archive:
         self._engine, self._factory = connect(self.root)
         # M4 路书：轻量路由图（真实图来自区域路网包构建工具，ADR-0008）
         self._routing_graph = routing_graph
-        # 骑行质量评分用的 POI 侧车（风景/补给/负面），惰性载入。
+        # 骑行质量评分用的 POI 侧车；与图**成对**存在（同一次走廊建图的副产物，见
+        # packbuild.build_graph_subprocess）。图在它就在，图清它就清——不单独落盘、不单独载入。
         self._poi_sidecar: PoiSidecar | None = None
-        self._poi_loaded = False
+        # 产出当前图的**走廊几何**（corridor.line_corridor / loop_corridor 描述）。
+        # 判"能不能复用"要靠它而不是图的 bbox——带状的走廊和它的外接矩形不是一回事，
+        # 见 _corridor_covers。
+        self._corridor_shape: dict | None = None
         # 当前规划区域（产物目录 regions/<region_id>/；多区域并存时切换此 id）。
         self.region_id = region_id
 
@@ -217,8 +265,14 @@ class Archive:
         self._engine.dispose()
 
     def release_routing_graph(self) -> None:
-        """释放进程内路网图（离开编辑器 / 切城市时调用，回收内存）。"""
+        """释放进程内路网图**及其 POI 侧车**（离开编辑器 / 切城市时调用，回收内存）。
+
+        两个必须一起清：侧车是为这张图那条走廊抽的，留下它既没有配套的图可用，又会
+        在常驻进程里一直占着（这正是当初内存化重构要避免的）。
+        """
         self._routing_graph = None
+        self._poi_sidecar = None
+        self._corridor_shape = None
 
     def warm_graph(self, points: list, mode: str = "driving", *, loop: dict | None = None) -> bool:
         """按需建好本次规划要用的走廊图并缓存（供异步预热；不落盘）。
@@ -231,9 +285,28 @@ class Archive:
 
     def graph_ready_for(self, points: list, *, loop: dict | None = None) -> bool:
         """当前进程内图是否已覆盖本次规划所需走廊（**不建图**，供预热端点快判）。"""
-        need = _needed_bbox(points, loop)
-        cur = self._routing_graph
-        return need is not None and cur is not None and _covers_bbox(graph_bbox(cur), need)
+        return self._corridor_hit(_request_points(points, loop), need=_needed_bbox(points, loop))
+
+    def _corridor_hit(
+        self,
+        pts: list[tuple[float, float]],
+        *,
+        need: tuple[float, float, float, float] | None = None,
+    ) -> bool:
+        """当前图能罩住这次请求吗？bbox 只当**快筛**，真正的判据是"点是否落在带内"。
+
+        只用 bbox 会在带子外接矩形的角上误命中（那里没有路），见 :func:`_corridor_covers`。
+        """
+        if self._routing_graph is None:
+            return False
+        if need is not None and not _covers_bbox(graph_bbox(self._routing_graph), need):
+            return False
+        if self._corridor_shape is None:
+            # 图是**注入**的（`Archive(routing_graph=...)` / `create_app` 的同名参数），没有
+            # 产出它的走廊几何，只能退回 bbox 判定——与加带裁之前的历史行为一致。自建的图
+            # 一定会记下几何，所以那条路径永远是精确判定。
+            return True
+        return _corridor_covers(self._corridor_shape, pts)
 
     def _session(self) -> Session:
         return self._factory()
@@ -244,10 +317,10 @@ class Archive:
         self._engine, self._factory = connect(self.root)
 
     def _poi(self) -> PoiSidecar | None:
-        """当前区域的 POI 侧车（惰性载入一次；缺文件 → None）。"""
-        if not self._poi_loaded:
-            self._poi_sidecar = PoiSidecar.load(self.root / "regions" / self.region_id / "poi.json")
-            self._poi_loaded = True
+        """当前走廊的 POI 侧车——就是随 `self._routing_graph` 一起建出来的那份。
+
+        未建图 / 侧车抽取失败 → None（`score_scenery` 会把风景维度剔除，不报错）。
+        """
         return self._poi_sidecar
 
     def abs_path(self, rel: str) -> Path:
@@ -948,14 +1021,11 @@ class Archive:
         cur = self._routing_graph  # 进程内缓存；不落盘、不读盘
 
         if loop is not None:
-            # 环线：按「锚点 ± radius 外接框」判定覆盖（单点框无法反应该框，故不能用 _pts_bbox）
-            need = loop_bbox(loop["anchor"], loop["radius_km"])
-            if cur is not None and _covers_bbox(graph_bbox(cur), need):
-                self._routing_graph = cur
-                return cur
-            built = self._ensure_corridor_graph(pts, mode, loop=loop)
-            self._routing_graph = built if built is not None else cur
-            return self._routing_graph
+            # 环线：锚点(+环绕中心)必须落在当前走廊内
+            if self._corridor_hit(_request_points(points, loop),
+                                  need=loop_bbox(loop["anchor"], loop["radius_km"])):
+                return cur  # 命中缓存 → 图与其 POI 都保持原样
+            return self._adopt_corridor(self._ensure_corridor_graph(pts, mode, loop=loop))
 
         if not pts:
             return None
@@ -964,18 +1034,25 @@ class Archive:
             from .corridor import buffer_km_for, corridor_bbox
 
             need = corridor_bbox(pts, buffer_km_for(pts))
-            if cur is not None and _covers_bbox(graph_bbox(cur), need):
-                self._routing_graph = cur
+            if self._corridor_hit(pts, need=need):
                 return cur
-            built = self._ensure_corridor_graph(pts, mode, fixed_bbox=need)
-            self._routing_graph = built if built is not None else cur
-            return self._routing_graph
+            return self._adopt_corridor(self._ensure_corridor_graph(pts, mode, fixed_bbox=need))
 
-        if cur is not None and _covers_bbox(graph_bbox(cur), _pts_bbox(pts)):
-            self._routing_graph = cur
+        if self._corridor_hit(pts, need=_pts_bbox(pts)):
             return cur
-        built = self._ensure_corridor_graph(pts, mode)
-        self._routing_graph = built if built is not None else cur
+        return self._adopt_corridor(self._ensure_corridor_graph(pts, mode))
+
+    def _adopt_corridor(
+        self, built: tuple[RoutingGraph, PoiSidecar | None, dict] | None
+    ) -> RoutingGraph | None:
+        """采纳一次走廊建图的产物——**图、其 POI 侧车、产出它的走廊几何**三者一起换。
+
+        建不出（`built is None`）时**保留原来那一组**：宁可继续用旧的，也不能出现
+        「新图配旧侧车」——那份侧车是按另一条走廊抽的，会给出与图不符的风景分。走廊几何
+        同理：留着它才能回答"当前这张图到底覆盖哪一片"，而不是只知道它的外接矩形。
+        """
+        if built is not None:
+            self._routing_graph, self._poi_sidecar, self._corridor_shape = built
         return self._routing_graph
 
     def _plan_loop(self, graph: RoutingGraph, loop: dict) -> list[dict[str, Any]]:
@@ -1009,13 +1086,29 @@ class Archive:
         *,
         loop: dict | None = None,
         fixed_bbox: tuple[float, float, float, float] | None = None,
-    ) -> RoutingGraph | None:
+    ) -> tuple[RoutingGraph, PoiSidecar | None, dict] | None:
         """起终点（或环线/单点）走廊不在当前图内时，用本地 PBF 建**内存**走廊图（单张无缝图）。
 
+        返回 ``(图, POI 侧车或 None, 走廊几何)``——侧车是建图子进程从**同一张裁片**上顺手
+        抽的（见 ``packbuild.build_graph_subprocess``），供骑行质量评分的风景维度；抽取失败
+        只让侧车为 None，不影响图。**三者必须一起用**（见 ``_adopt_corridor``）：走廊几何
+        是"这张图到底覆盖哪一片"的唯一答案，丢了下一次缓存判定就只能退化看外接矩形。
         无本地 PBF / 建图失败 → None（调用方回退当前图，不阻塞规划）。
+
+        裁剪用**多边形走廊带**而非外接矩形（斜向走廊矩形冗余可达 2–3 倍）；收敛循环只把
+        框交给我们，故每轮由框反解出 buffer/radius（见 ``corridor.buffer_from_bbox``）。
         """
         from . import pbfstore
-        from .corridor import adaptive_corridor, buffer_km_for, corridor_bbox, loop_bbox
+        from .corridor import (
+            adaptive_corridor,
+            buffer_from_bbox,
+            buffer_km_for,
+            corridor_bbox,
+            line_corridor,
+            loop_bbox,
+            loop_corridor,
+            radius_from_bbox,
+        )
         from .packbuild import build_graph_subprocess
 
         if fixed_bbox is not None:
@@ -1034,16 +1127,36 @@ class Archive:
         workdir = self.root / "tmp" / "osmium"
         start = [{"lat": la, "lng": ln} for la, ln in pts]
 
+        # `adaptive_corridor` 的 build 回调契约是 `(bbox) -> RoutingGraph`，侧车与走廊几何
+        # 没法从返回值里出去，用闭包变量捎带。**每次调用都整体赋值**——保证它们始终与最后
+        # 一次 `_build` 返回的那张图配对：若中途某轮抽取失败，宁可没有侧车，也不能把上一轮
+        # （另一条走廊）的侧车/几何配给这一轮的图。
+        built_poi: PoiSidecar | None = None
+        built_shape: dict | None = None
+
         def _build(bb: tuple[float, float, float, float]) -> RoutingGraph:
+            nonlocal built_poi, built_shape
             py = (bb[1], bb[0], bb[3], bb[2])  # (s,w,n,e) → pyrosm (minlon,minlat,maxlon,maxlat)
+            # 收敛每轮只给框，这里反解出这一轮的 buffer/radius，凑成带状裁剪的描述。
+            built_shape = (
+                loop_corridor(loop["anchor"], radius_from_bbox(bb))
+                if loop is not None
+                else line_corridor(pts, buffer_from_bbox(pts, bb))
+            )
             # 子进程建图：把 pandas/pyrosm 的内存峰值隔离出去，退出即归还 OS。
-            return build_graph_subprocess(pbfs, bbox=py, workdir=workdir)
+            # 侧车与图同批复用同一张裁片产出，故必须一起带回来。
+            graph, built_poi = build_graph_subprocess(
+                pbfs, bbox=py, workdir=workdir, corridor=built_shape
+            )
+            return graph
 
         if fixed_bbox is not None:  # 单点：固定框，建一次即可，不收敛
             try:
-                return _build(swne)
+                graph = _build(swne)
             except Exception:  # noqa: BLE001
                 return None
+            assert built_shape is not None  # _build 成功返回就一定会赋上
+            return graph, built_poi, built_shape
 
         def _plan(g: RoutingGraph) -> tuple[bool, list[tuple[float, float]]]:
             if loop is not None:
@@ -1064,7 +1177,8 @@ class Archive:
             )
         except Exception:  # noqa: BLE001 - 建走廊失败不阻塞规划（回退当前图）
             return None
-        return graph
+        assert built_shape is not None  # 跑过至少一轮 _build（max_rounds≥1）就一定有
+        return graph, built_poi, built_shape
 
     def plan_draft(
         self,
@@ -1121,6 +1235,10 @@ class Archive:
         coords = ((line or {}).get("coordinates")) or []
         result = _elevation_profile_from_coords(coords, self.root / "tmp" / "terrain_zxy")
         result["quality"] = self._quality_for(coords, result)
+        # 沿途关键点（主要街道 + 地标景点）供地图标注。放在 quality **之后**：
+        # 它依赖"图与其 POI 侧车已就位"，而 `_quality_for` 里的 `_ensure_graph` 正好是
+        # 触发建图/配侧车的那一步（见 `_key_landmarks_for` 的注释）。
+        result["landmarks"] = self._key_landmarks_for(coords)
         return result
 
     def _quality_for(self, coords: list, elevation: dict[str, Any] | None = None) -> dict[str, Any] | None:
@@ -1134,6 +1252,25 @@ class Archive:
             return score_route(graph, coords, self._poi(), elevation=elevation)
         except Exception:  # noqa: BLE001 - 评分失败绝不影响规划/剖面主流程
             return None
+
+    def _key_landmarks_for(self, coords: list) -> list[dict[str, Any]]:
+        """沿途关键点（主要街道段 + 地标景点）；无图/无侧车/任何异常 → ``[]``。
+
+        **必须自己先 `_ensure_graph`**，且要在 `_quality_for` 之后调用：`_adopt_corridor`
+        把图与其 POI 侧车**成对**替换，先读 `_poi()` 再取图会拿到上一条走廊的侧车，标出
+        与这条路线无关的街道/景点（还不报错，很难发现）。同理别省这一步去赌"侧车已就绪"
+        ——`/nearest-road`、`segments_metrics` 等路径都可能刚把这对换掉。
+
+        返回 ``[]`` 而不是 ``None``：前端拿到就往地图上放，不必再判空。
+        """
+        if len(coords) < 2:
+            return []
+        try:
+            pts = [{"lat": c[1], "lng": c[0]} for c in coords]
+            graph = self._ensure_graph(pts, "cycling")
+            return key_landmarks(coords, graph, self._poi())
+        except Exception:  # noqa: BLE001 - 标注是锦上添花，绝不影响剖面/评分主流程
+            return []
 
     def routebook_quality(self, routebook_id: int) -> dict[str, Any]:
         """已存在路书的质量评分（GET /routebooks/{id}/quality）。"""

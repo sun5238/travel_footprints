@@ -303,3 +303,168 @@ def score_route(
         "comfort": score_comfort(edges, elevation),
     }
     return combine(dims)
+
+# ---------- 沿途关键点（**仅供地图标注**；不参与评分，也不进 confidence） ----------
+#
+# 目标：一眼读出路线骨架（走的是哪几条街）+ 沿线值得停的一两个景点。
+# 用户的硬约束是"只要关键信息、不要凌乱"，所以这里**三层**收口：类别门槛 + 加权排序、
+# 同名只留最长段、总条数上限。宁可少标几个，也不铺满。
+
+# 街道重要度：既是**门槛**（不在这张表里的类别根本不标——residential/service/path 之流是
+# "毛细血管"，标出来只会糊满地图），也是排序**权重**。
+#
+# 刻意不用"纯等级排序"：那样一条 339m 的 trunk 碎段会盖过 5km 的次干道，而"路线骨架"
+# 显然是被走得最长的那几条。`长度 × 权重`用一个数同时表达"重要且长"。
+_ROAD_WEIGHT: dict[str, float] = {
+    "motorway": 2.0, "trunk": 2.0, "primary": 1.6,
+    "secondary": 1.3, "tertiary": 1.0, "cycleway": 0.9,
+}
+_ROAD_MIN_LEN_M = 500.0     # 太短的一段不值得标（339m 那种碎段要挡掉）
+_KEY_ROAD_LIMIT = 3
+_KEY_SPOT_LIMIT = 2
+_SPOT_MAX_DIST_M = 1500.0   # 离路线太远的算不上"沿线"
+_SPOT_MIN_GAP_M = 800.0     # 相邻入选景点的最小间距，免得两个标签挤成一团
+_SPOT_RING_SAMPLES = 16     # 面要素按环采样测距，控住成本
+_SPOT_ROUTE_STEP_M = 200.0  # 测距前先重采样路线，别拿两千多个顶点逐一比对
+
+
+def _road_runs(coords: list, graph: RoutingGraph) -> list[tuple[str, str, float, list]]:
+    """沿路线逐边取路名，合并**连续同名**的段 → ``[(name, category, length_m, anchor), …]``。
+
+    路线折线的顶点**就是图的路径节点**（见 ``routing.plan_route`` 的 seg_coords），所以
+    "这段属于哪条街"是**精确**的——用 ``_coord_index`` 反查节点，再 ``_edges_between``
+    取那条边，跟 ``route_time_min`` 是同一个姿势，不需要最近邻匹配。
+    """
+    idx = _coord_index(graph)
+    out: list[tuple[str, str, float, list]] = []
+    i, n = 0, len(coords)
+
+    def _edge_at(k: int):
+        a = idx.get((coords[k][1], coords[k][0]))
+        b = idx.get((coords[k + 1][1], coords[k + 1][0]))
+        return None if a is None or b is None else _edges_between(graph, a, b)
+
+    while i < n - 1:
+        e = _edge_at(i)
+        name = e.name if e is not None else None
+        if not name:
+            i += 1  # 无名段 → 断开，不算作某条街的一部分
+            continue
+        j, length, cats = i + 1, e.distance_m, [e.category]
+        while j < n - 1:
+            e2 = _edge_at(j)
+            if e2 is None or e2.name != name:
+                break
+            length += e2.distance_m
+            cats.append(e2.category)
+            j += 1
+        # 代表类别取这段里权重最高的一类（一条街可能 secondary/tertiary 混排）
+        cat = max(cats, key=lambda c: _ROAD_WEIGHT.get(c, 0.0))
+        out.append((name, cat, length, coords[(i + j) // 2]))  # 锚点取段中点，必在线上
+        i = j
+    return out
+
+
+def key_roads(
+    coords: list, graph: RoutingGraph | None, *, limit: int = _KEY_ROAD_LIMIT
+) -> list[dict]:
+    """沿线的**主要街道**段（按 `长度 × 类别权重` 排序，同名只留最长的一段）。"""
+    if graph is None or len(coords) < 2:
+        return []
+    # 同名多段（中途离开又回来）只保留最长的一段，避免同一条街标两三遍
+    best: dict[str, tuple[str, str, float, list]] = {}
+    for run in _road_runs(coords, graph):
+        name, cat, length, anchor = run
+        if cat not in _ROAD_WEIGHT or length < _ROAD_MIN_LEN_M:
+            continue
+        if name not in best or length > best[name][2]:
+            best[name] = run
+    ranked = sorted(best.values(), key=lambda r: -(r[2] * _ROAD_WEIGHT[r[1]]))
+    return [
+        {"kind": "road", "name": name, "category": cat,
+         "lat": round(anchor[1], 6), "lng": round(anchor[0], 6), "length_m": round(length)}
+        for name, cat, length, anchor in ranked[:limit]
+    ]
+
+
+def key_spots(
+    coords: list, sidecar: PoiSidecar | None, *, limit: int = _KEY_SPOT_LIMIT
+) -> list[dict]:
+    """沿线的**地标景点**（观景台/景区/山峰），按离路线的距离排序取前几个。
+
+    数据是**侧车里现成的**（风景维度③本来就在用），不额外抽任何东西。
+    """
+    if sidecar is None or len(coords) < 2:
+        return []
+    lngs = [c[0] for c in coords]
+    lats = [c[1] for c in coords]
+    s, w, n, e = min(lats), min(lngs), max(lats), max(lngs)
+    if not sidecar.aligned_with((s, w, n, e)):
+        return []
+    # 测距前把路线重采样一档：`_min_dist_to_polyline_m` 是"矿工点 × 全折线"，拿两千多个
+    # 顶点去比，乘以面要素的环采样数会白烧几百毫秒。1500m 量级的邻近判定不需要那个精度。
+    route = [[lng, lat] for lat, lng, _d in _resample(coords, _SPOT_ROUTE_STEP_M)] or coords
+    pad = _SPOT_MAX_DIST_M / _M_PER_DEG
+    cands: list[tuple[float, dict]] = []
+    for f in sidecar.features_in(s - pad, w - pad, n + pad, e + pad):
+        name = f.get("n")
+        if not name or f.get("g") != "scenery" or f.get("cat") not in _VIEWPOINT_CATS:
+            continue
+        if f["k"] == "point":
+            lng, lat = float(f["c"][0]), float(f["c"][1])
+            d = _min_dist_to_polyline_m(lat, lng, route)
+        elif f["k"] == "area" and len(f["c"]) >= 2:
+            # 面要素：按环采样取**离路线最近的那个顶点**当锚点（用质心可能落在凹形之外）
+            ring = f["c"]
+            step = max(1, len(ring) // _SPOT_RING_SAMPLES)
+            cand: tuple[float, float, float] | None = None  # (距离, lng, lat)
+            for v in ring[::step]:
+                dv = _min_dist_to_polyline_m(v[1], v[0], route)
+                if cand is None or dv < cand[0]:
+                    cand = (dv, float(v[0]), float(v[1]))
+            if cand is None:
+                continue
+            d, lng, lat = cand
+        else:
+            continue
+        if d <= _SPOT_MAX_DIST_M:
+            cands.append((d, {"kind": "spot", "name": name, "category": f["cat"],
+                              "lat": round(lat, 6), "lng": round(lng, 6), "dist_m": round(d)}))
+    cands.sort(key=lambda t: t[0])
+    # 最小间距：景区和它里面的那座桥/那个观景台往往只隔一两百米，两个标签会叠在一起。
+    # 按距离近的优先入选，与已选点太近的跳过。
+    picked: list[dict] = []
+    for _d, c in cands:
+        if any(haversine_km(c["lat"], c["lng"], p["lat"], p["lng"]) * 1000.0 < _SPOT_MIN_GAP_M
+               for p in picked):
+            continue
+        picked.append(c)
+        if len(picked) >= limit:
+            break
+    return picked
+
+
+def key_landmarks(
+    coords: list,
+    graph: RoutingGraph | None = None,
+    sidecar: PoiSidecar | None = None,
+    *,
+    road_limit: int = _KEY_ROAD_LIMIT,
+    spot_limit: int = _KEY_SPOT_LIMIT,
+) -> list[dict]:
+    """沿途关键点 = 主要街道段 + 地标景点（供地图标注）。
+
+    排序上街道在前（路线骨架），景点在后。**任何一步失败都只返回已有的部分**——
+    标注是锦上添花，绝不能把剖面/评分主流程带崩。
+    """
+    roads: list[dict] = []
+    spots: list[dict] = []
+    try:
+        roads = key_roads(coords, graph, limit=road_limit)
+    except Exception:  # noqa: BLE001
+        roads = []
+    try:
+        spots = key_spots(coords, sidecar, limit=spot_limit)
+    except Exception:  # noqa: BLE001
+        spots = []
+    return roads + spots

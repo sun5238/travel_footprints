@@ -255,6 +255,9 @@ class RouteEdge:
 
     ``surface`` / ``safety`` 是**评分用**的紧凑码（0=未知，1..5 越大越好），
     不参与路由权重——路由仍只看 ``category``（见 ``_edge_cost``）。
+
+    ``name`` 是 OSM 路名（无名字为 ``None``），**只用于标注**（"这段走的是哪条街"），
+    不参与任何计算。CSR 里不直接存字符串：存的是去重名字表的下标。
     """
 
     target: int
@@ -262,6 +265,7 @@ class RouteEdge:
     category: str
     surface: int = 0  # 路面质量码（0=未知；越大越好）
     safety: int = 0   # 路权与安全码（0=未知；越大越好）
+    name: str | None = None  # OSM 路名；仅标注用
 
 
 # 边类别 → 紧凑整数码（CSR 数组里存码，省内存；读回时还原成 str）。
@@ -335,8 +339,11 @@ class _EdgeSeq:
     def __iter__(self):
         g = self._g
         ids, tgt, dist, cat, surf, safe = g._ids, g._tgt, g._dist, g._cat, g._surf, g._safe
+        nidx, names = g._name_idx, g._names
         for k in range(self._s, self._e):
-            yield RouteEdge(ids[tgt[k]], dist[k], _CODE_CAT[cat[k]], surf[k], safe[k])
+            ni = nidx[k]
+            yield RouteEdge(ids[tgt[k]], dist[k], _CODE_CAT[cat[k]], surf[k], safe[k],
+                            names[ni] if ni >= 0 else None)
 
     def __getitem__(self, i):
         if isinstance(i, slice):
@@ -347,7 +354,9 @@ class _EdgeSeq:
         if k < self._s or k >= self._e:
             raise IndexError(i)
         g = self._g
-        return RouteEdge(g._ids[g._tgt[k]], g._dist[k], _CODE_CAT[g._cat[k]], g._surf[k], g._safe[k])
+        ni = g._name_idx[k]
+        return RouteEdge(g._ids[g._tgt[k]], g._dist[k], _CODE_CAT[g._cat[k]], g._surf[k], g._safe[k],
+                         g._names[ni] if ni >= 0 else None)
 
 
 class _AdjView:
@@ -411,8 +420,13 @@ class RoutingGraph:
         self._cat = array("b")
         self._surf = array("b")
         self._safe = array("b")
+        # 路名：CSR 里只存**去重名字表的下标**（-1 = 无名字），不存字符串。
+        # 一条路会切成很多段，同名字高度重复，去重后表通常只有几千条。
+        self._name_idx = array("i")
+        self._names: list[str] = []
+        self._name2idx: dict[str, int] = {}
         self._off = array("i", [0])
-        self._buckets: list[list[tuple[int, float, int, int, int]]] | None = []  # 构建期临时
+        self._buckets: list[list[tuple[int, float, int, int, int, int]]] | None = []  # 构建期临时
         self.nodes = _NodeView(self)
         self.adj = _AdjView(self)
 
@@ -425,6 +439,17 @@ class RoutingGraph:
         assert self._buckets is not None
         self._buckets.append([])
 
+    def _intern_name(self, name: str | None) -> int:
+        """路名 → 去重表下标（无名字 → -1）。同一条路被切成很多段，靠这里去重。"""
+        if not name:
+            return -1
+        i = self._name2idx.get(name)
+        if i is None:
+            i = len(self._names)
+            self._names.append(name)
+            self._name2idx[name] = i
+        return i
+
     def add_edge(self, frm: int, edge: RouteEdge) -> None:
         if self._buckets is None:
             raise RuntimeError("图已 finalize，不能再加边")
@@ -433,7 +458,8 @@ class RoutingGraph:
         if fi is None or ti is None:
             return
         self._buckets[fi].append(
-            (ti, edge.distance_m, _CAT_CODE[edge.category], edge.surface, edge.safety)
+            (ti, edge.distance_m, _CAT_CODE[edge.category], edge.surface, edge.safety,
+             self._intern_name(edge.name))
         )
 
     def finalize(self) -> None:
@@ -441,15 +467,17 @@ class RoutingGraph:
         if self._buckets is None:
             return
         tgt = array("i"); dist = array("f")
-        cat = array("b"); surf = array("b"); safe = array("b")
+        cat = array("b"); surf = array("b"); safe = array("b"); nidx = array("i")
         off = array("i", [0])
         total = 0
         for b in self._buckets:
-            for t, d, c, s, sf in b:
+            for t, d, c, s, sf, ni in b:
                 tgt.append(t); dist.append(d); cat.append(c); surf.append(s); safe.append(sf)
+                nidx.append(ni)
             total += len(b)
             off.append(total)
-        self._tgt, self._dist, self._cat, self._surf, self._safe, self._off = tgt, dist, cat, surf, safe, off
+        (self._tgt, self._dist, self._cat, self._surf, self._safe,
+         self._name_idx, self._off) = tgt, dist, cat, surf, safe, nidx, off
         self._buckets = None
 
 
@@ -995,21 +1023,33 @@ def _path_edges(graph: RoutingGraph, path: list[int]) -> set[tuple[int, int]]:
 # ---------- 二进制转储（子进程建图 → 父进程读回；数组直读，父进程内存 = 数组本身） ----------
 
 _BIN_MAGIC = b"TFG1"
+# 格式版本：**加/删并列数组或改写出顺序就要 +1**。该产物只活在临时目录、只做同机
+# 父子进程传递，不做向后兼容——但旧文件若被误喂进来，meta 里的版本号能让 load 明确报错，
+# 而不是按错位的字节读出张乱图。
+_BIN_VERSION = 2
 
 
 def dump_graph_binary(graph: RoutingGraph, path: Path) -> Path:
     """把图写成二进制（header + 各并列数组原样 tofile）。仅供同机子进程/父进程传递。"""
     graph.finalize()
     path.parent.mkdir(parents=True, exist_ok=True)
-    meta = {"n": len(graph._ids), "e": len(graph._tgt)}
+    meta = {
+        "v": _BIN_VERSION,
+        "n": len(graph._ids),
+        "e": len(graph._tgt),
+        "nn": len(graph._names),
+    }
     head = json.dumps(meta).encode("utf-8")
     with open(path, "wb") as f:
         f.write(_BIN_MAGIC)
         f.write(struct.pack("<I", len(head)))
         f.write(head)
         for arr in (graph._ids, graph._lat, graph._lng, graph._off,
-                    graph._tgt, graph._dist, graph._cat, graph._surf, graph._safe):
+                    graph._tgt, graph._dist, graph._cat, graph._surf, graph._safe,
+                    graph._name_idx):
             arr.tofile(f)
+        # 去重名字表（几千条短串）→ 一段 JSON 收尾，不值得为它设计更紧凑的编码。
+        f.write(json.dumps(graph._names, ensure_ascii=False).encode("utf-8"))
     return path
 
 
@@ -1021,6 +1061,10 @@ def load_graph_binary(path: Path) -> RoutingGraph:
             raise ValueError(f"不是图二进制文件: {path}")
         (hlen,) = struct.unpack("<I", f.read(4))
         meta = json.loads(f.read(hlen))
+        if int(meta.get("v", 0)) != _BIN_VERSION:
+            raise ValueError(
+                f"图二进制版本不符（文件 {meta.get('v')}，期望 {_BIN_VERSION}）: {path}"
+            )
         n, e = int(meta["n"]), int(meta["e"])
 
         def rd(typecode: str, count: int):
@@ -1037,6 +1081,9 @@ def load_graph_binary(path: Path) -> RoutingGraph:
         g._cat = rd("b", e)
         g._surf = rd("b", e)
         g._safe = rd("b", e)
+        g._name_idx = rd("i", e)
+        g._names = list(json.loads(f.read().decode("utf-8")))
+    g._name2idx = {nm: i for i, nm in enumerate(g._names)}
     g._id2idx = {int(nid): i for i, nid in enumerate(g._ids)}
     g._buckets = None
     return g

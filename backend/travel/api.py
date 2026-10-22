@@ -527,13 +527,18 @@ def plan_draft_alternatives(
 
 
 @router.post("/planner/profile")
-def plan_draft_profile(payload: RouteProfileIn, request: Request) -> dict[str, object]:
+def plan_draft_profile(
+    payload: RouteProfileIn,
+    request: Request,
+    landmarks: bool = Query(default=True),
+) -> dict[str, object]:
     """无状态海拔剖面 + 爬坡单元（草稿/已存在共用，不落库）：按 line 坐标采样（本地 DEM 优先）。
 
     返回形状与 /routebooks/{id}/elevation-profile 一致。坐标不足 → 400。
+    ``?landmarks=0``：调用方已有沿途关键点（规划响应自带 / 库内快照）→ 跳过这段计算。
     """
     try:
-        return _archive(request).profile_from_line(payload.line)
+        return _archive(request).profile_from_line(payload.line, landmarks=landmarks)
     except ValueError as exc:
         raise _bad(exc) from exc
 
@@ -650,21 +655,19 @@ def planner_release(request: Request) -> dict[str, object]:
 
 @router.post("/planner/route-slope")
 def plan_draft_route_slope(payload: RouteProfileIn, request: Request) -> dict[str, object]:
-    """把路线拆成 ~120m 小段并给每段坡度%（用**本地** DEM，不走在线）。
+    """把路线拆成 ~120m 小段并给每段坡度%（用**本地 DEM 缓存**，不走在线）。
 
-    前端据此给规划出的路线按坡度着色（绿缓→红陡）。坐标不足/缺 DEM → 400。
+    前端据此给规划出的路线按坡度着色（绿缓→红陡）。坐标不足 → 400；
+    缓存无覆盖 → 各段 grade=None（前端按灰处理，不报错、不出网）。
     """
     line = payload.line or {}
     coords = line.get("coordinates") or []
     if len(coords) < 2:
         raise _bad(ValueError("line.coordinates 至少 2 个点"))
     archive = _archive(request)
-    tiles = archive.root / "tmp" / "terrain_zxy"
-    if not tiles.exists():
-        raise _bad(ValueError("缺本地 DEM 瓦片，先跑 ./scripts/build-terrain.sh --download"))
     from .slope import route_grades
 
-    return {"segments": route_grades([coords], tiles, step_m=120.0)}
+    return {"segments": route_grades([coords], dem.cache_dir(archive.root), step_m=120.0)}
 
 
 @router.post("/planner/loop")
@@ -1201,32 +1204,13 @@ def dem_prefetch_status(job_id: str, request: Request) -> dict[str, object]:
     }
 
 
-@router.post("/routebooks/import", status_code=201)
-async def import_routebook(request: Request, file: UploadFile = File(...)) -> dict[str, object]:
-    """导入路书包 → 新建一本（同名不覆盖，S6）。"""
-    archive = _archive(request)
-    tmp = archive.root / "tmp" / f"routebook_{file.filename or 'import.zip'}"
-    tmp.parent.mkdir(parents=True, exist_ok=True)
-    with tmp.open("wb") as out:
-        while chunk := await file.read(1024 * 1024):
-            out.write(chunk)
-    await file.close()
+@router.post("/routebooks/{routebook_id}/duplicate", status_code=201)
+def duplicate_routebook(routebook_id: int, request: Request) -> dict[str, object]:
+    """复制路书为新的一本（原名 + "副本"），几何/里程/环线/选路微调原样带过来。"""
     try:
-        return archive.import_routebook(tmp)
+        return _archive(request).duplicate_routebook(routebook_id)
     except ValueError as exc:
         raise _bad(exc) from exc
-    finally:
-        tmp.unlink(missing_ok=True)
-
-
-@router.get("/routebooks/{routebook_id}/export")
-def export_routebook(routebook_id: int, request: Request) -> FileResponse:
-    archive = _archive(request)
-    try:
-        dest = archive.export_routebook(routebook_id)
-    except ValueError as exc:
-        raise _bad(exc) from exc
-    return FileResponse(dest, media_type="application/zip", filename=dest.name)
 
 
 @router.get("/routebooks/{routebook_id}/export.gpx")
@@ -1242,16 +1226,6 @@ def export_routebook_gpx(routebook_id: int, request: Request) -> Response:
         media_type="text/xml",
         headers={"Content-Disposition": 'attachment; filename="routebook.gpx"'},
     )
-
-
-@router.get("/routebooks/{routebook_id}/nav")
-def routebook_nav(routebook_id: int, request: Request) -> dict[str, object]:
-    """路书导航交接三件套（腾讯/高德深链 + 文本兜底）。"""
-    archive = _archive(request)
-    try:
-        return archive.routebook_nav(routebook_id)
-    except ValueError as exc:
-        raise _bad(exc) from exc
 
 
 @router.delete("/routebooks/{routebook_id}", status_code=204)

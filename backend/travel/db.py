@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from . import models
 from .config import DB_FILENAME
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 # v1 -> v2（M2，见 import-draft.md §7）：
 #   独立 trail 表并入 visit（visit 自增轨迹增强列）后删除；transport_leg 增 price。
@@ -45,6 +45,14 @@ def _v5_to_v6(conn) -> None:
     cols = {row[1] for row in conn.execute(text("PRAGMA table_info(routebook)"))}
     if "preset" in cols:
         conn.execute(text("ALTER TABLE routebook DROP COLUMN preset"))
+
+
+# v7 -> v8（路书计算快照）：routebook 加 stats_json（海拔剖面/爬升/坡度/难度 + 骑行星级
+# 的持久化快照，几何变化时后端重算；免得列表每开一次都临时算一遍）。
+def _v7_to_v8(conn) -> None:
+    cols = {row[1] for row in conn.execute(text("PRAGMA table_info(routebook)"))}
+    if "stats_json" not in cols:
+        conn.execute(text("ALTER TABLE routebook ADD COLUMN stats_json TEXT"))
 
 
 # v6 -> v7（环线持久化）：routebook 加 loop（显式布尔，不再由几何闭合反推）+
@@ -163,6 +171,9 @@ def _upgrade(conn, current: int) -> None:
         elif current == 6:
             _v6_to_v7(conn)
             current = 7
+        elif current == 7:
+            _v7_to_v8(conn)
+            current = 8
         else:  # pragma: no cover - 防御：未知旧版本
             raise RuntimeError(f"不支持的 schema 版本起点: {current}")
         conn.execute(text("UPDATE schema_version SET version = :v"), {"v": current})

@@ -23,7 +23,7 @@ class _FakeImg:
 
 
 def test_route_grades_flat(monkeypatch):
-    monkeypatch.setattr(slope, "sample", lambda lat, lng, td, z=13: 500.0)
+    monkeypatch.setattr(slope, "sample", lambda lat, lng, dem_root, zooms=None: 500.0)
     g = slope.route_grades([[[100.0, 30.0], [100.01, 30.0]]], Path("."), step_m=200)
     assert len(g) >= 2
     assert all(x["grade"] == 0.0 for x in g)
@@ -32,19 +32,19 @@ def test_route_grades_flat(monkeypatch):
 
 def test_route_grades_climb_positive(monkeypatch):
     # 高程随经度线性上升 → 坡度为正
-    monkeypatch.setattr(slope, "sample", lambda lat, lng, td, z=13: (lng - 100.0) * 10000.0)
+    monkeypatch.setattr(slope, "sample", lambda lat, lng, dem_root, zooms=None: (lng - 100.0) * 10000.0)
     g = slope.route_grades([[[100.0, 30.0], [100.01, 30.0]]], Path("."), step_m=200)
     assert all(x["grade"] > 0 for x in g)
 
 
 def test_route_grades_descend_negative(monkeypatch):
-    monkeypatch.setattr(slope, "sample", lambda lat, lng, td, z=13: (100.02 - lng) * 10000.0)
+    monkeypatch.setattr(slope, "sample", lambda lat, lng, dem_root, zooms=None: (100.02 - lng) * 10000.0)
     g = slope.route_grades([[[100.0, 30.0], [100.01, 30.0]]], Path("."), step_m=200)
     assert all(x["grade"] < 0 for x in g)
 
 
 def test_route_grades_missing_elevation(monkeypatch):
-    monkeypatch.setattr(slope, "sample", lambda lat, lng, td, z=13: None)
+    monkeypatch.setattr(slope, "sample", lambda lat, lng, dem_root, zooms=None: None)
     g = slope.route_grades([[[100.0, 30.0], [100.01, 30.0]]], Path("."), step_m=200)
     assert g and all(x["grade"] is None for x in g)
 
@@ -67,11 +67,29 @@ def test_sample_avg_missing_tile(monkeypatch):
     assert slope.sample_avg(30.57, 104.07, Path(".")) is None
 
 
+def test_sample_avg_zoom_fallback(monkeypatch):
+    """z11 瓦片缺 → 回退到 z10；返回 z10 的高程（不联网）。"""
+    seen = []
+
+    def fake_img(_root, z, _x, _y):
+        seen.append(z)
+        return None if z == 11 else _FakeImg(300)
+
+    monkeypatch.setattr(slope, "_tile_image", fake_img)
+    assert slope.sample_avg(30.57, 104.07, Path(".")) == 300.0
+    assert seen[0] == 11 and 10 in seen  # 先试 z11，再退 z10
+
+
+def test_sample_all_zooms_missing(monkeypatch):
+    monkeypatch.setattr(slope, "_tile_image", lambda *a, **k: None)
+    assert slope.sample(30.57, 104.07, Path(".")) is None
+
+
 # ---------- route_profile（沿路线等距重采样） ----------
 
 def test_route_profile_spacing_and_ele(monkeypatch):
     # 高程 = 经度线性 → 剖面 ele 随 d_km 单调
-    monkeypatch.setattr(slope, "sample_avg", lambda lat, lng, td, z=13: (lng - 100.0) * 10000.0)
+    monkeypatch.setattr(slope, "sample_avg", lambda lat, lng, dem_root, zooms=None, half=2: (lng - 100.0) * 10000.0)
     # 经度 100.0→100.09 约 8.6km；step 1000m → 约 9 点
     prof = slope.route_profile([[100.0, 30.0], [100.09, 30.0]], Path("."), step_m=1000.0)
     assert prof[0]["d_km"] == 0.0

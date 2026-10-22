@@ -99,13 +99,16 @@ def _tables(db: Path) -> set[str]:
 
 
 def test_v1_opens_and_migrates_to_current_with_data_intact(data_root):
+    """v1 库 → 当前版本（v8）：行数/列齐备。"""
     _make_v1_db(data_root)
     archive = Archive(data_root)
 
-    assert _version(data_root / "travel.db") == 7
+    assert _version(data_root / "travel.db") == 8
     visit_cols = _columns(data_root / "travel.db", "visit")
     assert {"label", "companions", "pos_kind", "gpx_path", "drawn_geojson", "difficulty"} <= visit_cols
     assert _columns(data_root / "travel.db", "transport_leg") >= {"price"}
+    # v8：routebook 快照列随迁移补上
+    assert "stats_json" in _columns(data_root / "travel.db", "routebook")
 
     visits = archive.list_visits()
     assert len(visits) == 1
@@ -147,12 +150,14 @@ def test_fresh_root_is_current_and_has_no_trail(data_root):
     archive = Archive(data_root)
     archive.close()
     db = data_root / "travel.db"
-    assert _version(db) == 7
+    assert _version(db) == 8
     assert "label" in _columns(db, "visit")
     assert "price" in _columns(db, "transport_leg")
     assert {"routebook", "route_point", "route_stop"} <= _tables(db)
     # v7：环线持久化列
     assert {"loop", "loop_center"} <= _columns(db, "routebook")
+    # v8：计算快照列（海拔/坡度/难度 + 骑行星级落库）
+    assert "stats_json" in _columns(db, "routebook")
     assert "trail" not in _tables(db)
 
 
@@ -160,6 +165,6 @@ def test_reopen_is_idempotent(data_root):
     _make_v1_db(data_root)
     Archive(data_root).close()
     second = Archive(data_root)  # 再开不应重复迁移/报错
-    assert _version(data_root / "travel.db") == 7
+    assert _version(data_root / "travel.db") == 8
     assert len(second.list_visits()) == 1  # 旧行未被破坏
     second.close()

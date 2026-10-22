@@ -69,9 +69,9 @@ def test_route_plan_stateless_profile_dem(client_with_graph, data_root, monkeypa
     # 有本地 DEM 瓦片目录 → 走 DEM 分支（打桩样本：高程随经度上升 → 应检出 1 个爬坡单元）
     from travel import slope
 
-    (data_root / "tmp" / "terrain_zxy").mkdir(parents=True, exist_ok=True)
+    (data_root / "tmp" / "dem_cache").mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(
-        slope, "sample_avg", lambda lat, lng, td, z=13, half=2: (lng - 100.0) * 10000.0
+        slope, "sample_avg", lambda lat, lng, dem_root, zooms=None, half=2: (lng - 100.0) * 10000.0
     )
     r = client_with_graph.post("/api/planner/profile", json={"line": LINE})
     assert r.status_code == 200

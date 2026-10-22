@@ -32,7 +32,9 @@ _DASH_TOP = re.compile(r"\bdashboard\.({_FIELD})\b")
 # - M4 路书：rbEditor/点的本地状态字段（后端以 snake_case 返回，camel 为前端本地态）
 _KNOWN_MISSING = {
     "city", "value", "role", "get", "has", "set",
-    "source", "line", "nav", "mileageKm", "mileageManual", "drawMode",
+    "source", "line", "mileageKm", "mileageManual", "drawMode",
+    # 自动命名前端本地态（后端以 name 落库，无 name_manual 字段）
+    "nameManual",
     "overrideGeo", "error", "dirty",
     "posKind", "hasCoords", "stopType", "stopName", "stopNote",
     # m.remove() / m.flyTo() 是 MapLibre Map/Marker 方法名，不是数据字段

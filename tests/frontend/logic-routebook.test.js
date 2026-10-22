@@ -15,16 +15,20 @@ import {
   editorReducer,
   gridCellsOf,
   haversineKm,
+  keepCandidateIdx,
   loopCenterBaseVisible,
   loopPlanGate,
-  markerLabel,
-  markerRole,
   matchPlaceName,
   modeLabel,
   normalizePoints,
+  orderLandmarksAlongRoute,
   parseLastCity,
   pointsToPayload,
+  renderElevSvg,
   shouldRefreshPointName,
+  suggestRoutebookName,
+  thumbSvgHtml,
+  filterRoutebooks,
   sliceLineByKm,
   smoothPathD,
   splitCandidatesByCommon,
@@ -47,28 +51,6 @@ test("modeLabel 中文化", () => {
 test("stopLabel 映射停靠类型", () => {
   assert.equal(stopLabel({ stop_type: "charging" }), "充电");
   assert.equal(stopLabel({ stop_type: null }), null);
-});
-
-test("markerRole 与面板模板同序号（含环线/单点）", () => {
-  // 普通模式：首=起点、末=终点、中间=途经（序号用全数组下标，与面板 slice(1,-1) 的 i+1 一致）
-  assert.equal(markerRole(0, 3, false), "起点");
-  assert.equal(markerRole(1, 3, false), "途经1");
-  assert.equal(markerRole(2, 3, false), "终点");
-  assert.equal(markerRole(0, 2, false), "起点");
-  assert.equal(markerRole(1, 2, false), "终点");
-  assert.equal(markerRole(0, 1, false), "起点");   // 只有起点时不冒出一个"终点"
-  // 环线模式：首=环形起点，其余都是途经（与面板 slice(1) 的 i+1 一致）
-  assert.equal(markerRole(0, 3, true), "环形起点");
-  assert.equal(markerRole(1, 3, true), "途经1");
-  assert.equal(markerRole(2, 3, true), "途经2");
-});
-
-test("markerLabel 拼角色与名字，无名字只留角色", () => {
-  assert.equal(markerLabel({ name: "广都" }, 0, 3, false), "起点·广都");
-  assert.equal(markerLabel({ name: " 环湖西路 " }, 1, 3, false), "途经1·环湖西路"); // 去空白
-  assert.equal(markerLabel({ name: "" }, 1, 3, false), "途经1");              // 不留空破折号
-  assert.equal(markerLabel(null, 0, 1, false), "起点");
-  assert.equal(markerLabel({ name: "都江堰" }, 0, 2, true), "环形起点·都江堰");
 });
 
 test("normalizePoints snake→camel 且标记有/无坐标", () => {
@@ -614,10 +596,12 @@ test("editorReducer 非白名单动作清空候选（movePoint 后旧候选失�
   s = editorReducer(s, { type: "movePoint", id: 1, lat: 30.1, lng: 100.1 });
   assert.equal(s.routeCandidates.length, 0);
   assert.equal(s.selectedCandidateIdx, null);
-  // 白名单动作（如 setNav）不清空
+  // 白名单动作（如 setError / autoName）不清空
   s = editorReducer(emptyEditorState(), { type: "setRouteCandidates", candidates: CAND_LINES });
-  s = editorReducer(s, { type: "setNav", nav: "http://x" });
+  s = editorReducer(s, { type: "setError", error: "x" });
   assert.equal(s.routeCandidates.length, 2);
+  s = editorReducer(s, { type: "autoName", name: "x" });
+  assert.equal(s.routeCandidates.length, 2, "autoName 是派生值动作，绝不能清候选");
 });
 
 test("editorReducer clearRouteCandidates 清空", () => {
@@ -886,6 +870,21 @@ test("loopCenterBaseVisible：草稿/改动显示，查看已存隐藏", () => {
   assert.equal(loopCenterBaseVisible({ loopMode: false, id: null, dirty: true }), false); // 非环线
 });
 
+test("keepCandidateIdx 保留用户在等待期手选的候选", () => {
+  // 用户在"规划中"期间点了备选 #2（索引 1）→ 结果落地后仍选它，不能顶回 #0
+  assert.equal(keepCandidateIdx(1, 3), 1);
+  assert.equal(keepCandidateIdx(2, 3), 2);
+  // 首次规划（还没选过）→ 默认首条
+  assert.equal(keepCandidateIdx(null, 3), 0);
+  assert.equal(keepCandidateIdx(undefined, 3), 0);
+  // 新候选变少，旧索引越界 → 回默认首条
+  assert.equal(keepCandidateIdx(2, 2), 0);
+  // 空/非法输入不炸
+  assert.equal(keepCandidateIdx(1, 0), 0);
+  assert.equal(keepCandidateIdx(1, null), 0);
+  assert.equal(keepCandidateIdx(-1, 3), 0);
+});
+
 test("splitCandidatesByCommon 共用段实心/独有段区分", () => {
   const A = { type: "LineString", coordinates: [[100, 30], [100.01, 30], [100.02, 30], [100.03, 30]] };
   const B = { type: "LineString", coordinates: [[100, 30], [100.01, 30], [100.05, 30], [100.06, 30]] };
@@ -1015,4 +1014,224 @@ test("starsToHtml: 越界夹到 0..5，非法输入为空", () => {
   assert.equal(starsToHtml(9), "★★★★★");
   assert.equal(starsToHtml(null), "");
   assert.equal(starsToHtml("x"), "");
+});
+
+// ---- 沿途关键点排序（orderLandmarksAlongRoute） ----
+test("orderLandmarksAlongRoute：按沿线里程重排为起点→终点", () => {
+  // 折线：西(104.0) → 东(104.1)；点按乱序给，应按经度（=沿线距离）升序重排
+  const coords = [[104.0, 30.0], [104.05, 30.0], [104.1, 30.0]];
+  const kps = [
+    { name: "东", lat: 30.0, lng: 104.1 },
+    { name: "西", lat: 30.0, lng: 104.0 },
+    { name: "中", lat: 30.0, lng: 104.05 },
+  ];
+  assert.deepEqual(orderLandmarksAlongRoute(coords, kps).map((k) => k.name), ["西", "中", "东"]);
+});
+
+test("orderLandmarksAlongRoute：无坐标的点排末尾且保持原序", () => {
+  const coords = [[104.1, 30.0], [104.0, 30.0]];
+  const kps = [
+    { name: "无A", lat: null, lng: null },
+    { name: "起点侧", lat: 30.0, lng: 104.0 },
+    { name: "无B", lat: 30.0, lng: NaN },
+  ];
+  assert.deepEqual(
+    orderLandmarksAlongRoute(coords, kps).map((k) => k.name),
+    ["起点侧", "无A", "无B"]
+  );
+});
+
+test("orderLandmarksAlongRoute：坐标不足/单点 → 原样返回", () => {
+  const kps = [{ name: "a", lat: 30, lng: 104 }, { name: "b", lat: 30.1, lng: 104.1 }];
+  assert.equal(orderLandmarksAlongRoute([], kps), kps);
+  assert.equal(orderLandmarksAlongRoute([[104, 30]], kps), kps);
+});
+
+// ---- 路线缩略图（thumbSvgHtml） ----
+test("thumbSvgHtml：坐标不足/退化单点 → 空串", () => {
+  assert.equal(thumbSvgHtml([]), "");
+  assert.equal(thumbSvgHtml([[104, 30]]), "");
+  assert.equal(thumbSvgHtml([[104, 30], [104, 30]]), ""); // 两点重合，画不出线
+});
+
+test("thumbSvgHtml：北向上（lat 大的点 y 小）+ 起终点标记", () => {
+  const svg = thumbSvgHtml([[104.0, 30.0], [104.0, 31.0]]);
+  assert.ok(svg.startsWith("<svg"));
+  const m = svg.match(/<polyline points="([^"]+)"/);
+  assert.ok(m, "有 polyline");
+  const pts = m[1].split(" ").map((s) => s.split(",").map(Number));
+  assert.equal(pts.length, 2);
+  assert.ok(pts[0][1] > pts[1][1], "北点（lat=31）应在上（y 更小）");
+  assert.ok(svg.includes('fill="#16a34a"'), "起点绿圆");
+  assert.ok(svg.includes('fill="#dc2626"'), "终点红方");
+});
+
+test("thumbSvgHtml：闭合环线首尾相接且无终点标记", () => {
+  const ring = [[104.0, 30.0], [104.1, 30.0], [104.1, 30.1], [104.0, 30.0]];
+  // 故意不给闭合尾点，closed 应把首点接回
+  const open = ring.slice(0, 3);
+  const svg = thumbSvgHtml(open, { closed: true });
+  const m = svg.match(/<polyline points="([^"]+)"/);
+  const pts = m[1].split(" ").map((s) => s.split(",").map(Number));
+  assert.deepEqual(pts[0], pts[pts.length - 1], "首点接回尾点成环");
+  assert.ok(!svg.includes("#dc2626"), "环线不画终点标");
+  assert.ok(svg.includes('fill="#16a34a"'), "仍画起点标");
+});
+
+test("thumbSvgHtml：大几何抽稀到 maxPts 以内", () => {
+  const coords = [];
+  for (let i = 0; i < 2000; i++) coords.push([104 + i * 0.0001, 30 + i * 0.00001]);
+  const svg = thumbSvgHtml(coords, { maxPts: 100 });
+  const m = svg.match(/<polyline points="([^"]+)"/);
+  const n = m[1].split(" ").length;
+  assert.ok(n <= 102, `抽稀后 ${n} 点应 ≤ ~102（maxPts+首尾）`);
+});
+
+// ---- 自动命名（suggestRoutebookName） ----
+test("suggestRoutebookName：起终点 + 模式组合", () => {
+  const mk = (...names) => names.map((n, i) => ({ id: i + 1, name: n }));
+  assert.equal(
+    suggestRoutebookName({ mode: "cycling", points: mk("成都", "都江堰") }),
+    "成都 → 都江堰 · 骑行"
+  );
+  assert.equal(
+    suggestRoutebookName({ mode: "driving", points: mk("成都", "都江堰") }),
+    "成都 → 都江堰 · 自驾"
+  );
+});
+
+test("suggestRoutebookName：环线用锚点名 + 途经数", () => {
+  const mk = (...names) => names.map((n, i) => ({ id: i + 1, name: n }));
+  assert.equal(
+    suggestRoutebookName({ mode: "cycling", loopMode: true, points: mk("黑龙滩") }),
+    "黑龙滩 环线 · 骑行"
+  );
+  assert.equal(
+    suggestRoutebookName({ mode: "cycling", loopMode: true, points: mk("黑龙滩", "A", "B") }),
+    "黑龙滩 环线 · 骑行（2 途经）"
+  );
+  assert.equal(
+    suggestRoutebookName({ mode: "driving", points: mk("成都", "映秀", "都江堰") }),
+    "成都 → 都江堰 · 自驾（1 途经）"
+  );
+});
+
+test("suggestRoutebookName：往返/无名字/单点普通线", () => {
+  const mk = (...names) => names.map((n, i) => ({ id: i + 1, name: n }));
+  assert.equal(
+    suggestRoutebookName({ mode: "walking", points: mk("青城山", "青城山") }),
+    "青城山 往返 · 徒步"
+  );
+  assert.equal(suggestRoutebookName({ mode: "cycling", points: mk("", "") }), "");
+  assert.equal(suggestRoutebookName({ mode: "cycling", points: mk("孤点") }), ""); // 普通线单点不成对
+});
+
+// ---- 列表组合过滤（filterRoutebooks） ----
+const FBOOKS = [
+  { id: 1, mode: "cycling", mileage_km: 12 },
+  { id: 2, mode: "cycling", mileage_km: 59 },
+  { id: 3, mode: "driving", mileage_km: 220 },
+  { id: 4, mode: "walking", mileage_km: null },
+];
+
+test("filterRoutebooks：模式 + 距离区间组合", () => {
+  assert.deepEqual(
+    filterRoutebooks(FBOOKS, { mode: "cycling" }).map((b) => b.id),
+    [1, 2]
+  );
+  assert.deepEqual(
+    filterRoutebooks(FBOOKS, { mode: "cycling", distMin: 20, distMax: 100 }).map((b) => b.id),
+    [2]
+  );
+  assert.deepEqual(
+    filterRoutebooks(FBOOKS, { distMin: 50 }).map((b) => b.id),
+    [2, 3]
+  );
+  assert.deepEqual(
+    filterRoutebooks(FBOOKS, { distMax: 13 }).map((b) => b.id),
+    [1]
+  );
+});
+
+test("filterRoutebooks：无里程的书在有距离界时排除；空串=无界", () => {
+  assert.deepEqual(
+    filterRoutebooks(FBOOKS, { distMin: "" }).map((b) => b.id),
+    [1, 2, 3, 4]
+  );
+  assert.deepEqual(
+    filterRoutebooks(FBOOKS, { distMin: "0", distMax: "" }).map((b) => b.id),
+    [1, 2, 3] // id=4 无里程被排除
+  );
+  assert.deepEqual(filterRoutebooks(FBOOKS, {}).map((b) => b.id), [1, 2, 3, 4]);
+});
+
+// ---- 海拔剖面渲染（renderElevSvg） ----
+test("renderElevSvg：无 profile → null；海拔缺失 → 空图 + 提示文案", () => {
+  assert.equal(renderElevSvg(null), null);
+  assert.equal(renderElevSvg({}), null);
+  const noEle = renderElevSvg({ profile: [{ d_km: 0, ele: null }], total_km: 5 });
+  assert.equal(noEle.svg, "");
+  assert.ok(noEle.text.includes("海拔未取得"));
+});
+
+test("renderElevSvg：正常剖面出 svg + 汇总文案；highlightIdx 改色带透明度", () => {
+  const p = {
+    profile: [{ d_km: 0, ele: 500 }, { d_km: 5, ele: 900 }],
+    climbs: [{ d0_km: 0, d1_km: 3, len_km: 3, asc_m: 400, avg_grade_pct: 13, max_grade_pct: 15, level: "较难" }],
+    total_km: 5, ascent_m: 400, avg_slope_pct: 8, max_slope_pct: 15, difficulty: "较难",
+  };
+  const r = renderElevSvg(p);
+  assert.ok(r.svg.startsWith("<svg"));
+  assert.ok(r.text.includes("全程 5 km"));
+  assert.ok(r.text.includes("爬升 400 m"));
+  assert.ok(r.svg.includes("rgba(225,29,72,0.06)"), "未高亮爬坡带淡色");
+  const hl = renderElevSvg(p, { highlightIdx: 0 });
+  assert.ok(hl.svg.includes("rgba(225,29,72,0.18)"), "高亮爬坡带加深");
+});
+
+// ---- 自动命名状态机（nameManual / autoName） ----
+test("autoName 仅在非人工态改名且不置 dirty；setName 空名解除人工", () => {
+  let s = editorReducer(emptyEditorState(), { type: "draftNew", name: "", mode: "cycling" });
+  assert.equal(s.nameManual, false);
+  s = editorReducer(s, {
+    type: "autoName",
+    name: suggestRoutebookName(s),
+  });
+  // 无点时建议名为空，autoName 保持旧名
+  assert.equal(s.name, "");
+  // 地图点两下 + 起/终点命名（真实链路），watch 派发 autoName
+  s = editorReducer(s, { type: "addPoint", id: 1, lat: 30.65, lng: 104.06 });
+  s = editorReducer(s, { type: "addPoint", id: 2, lat: 30.99, lng: 103.62 });
+  s = editorReducer(s, { type: "setEndpoint", which: "start", name: "成都" });
+  s = editorReducer(s, { type: "setEndpoint", which: "end", name: "都江堰" });
+  s = editorReducer(s, { type: "autoName", name: suggestRoutebookName(s) });
+  assert.equal(s.name, "成都 → 都江堰 · 骑行");
+  assert.equal(s.dirty, true, "draftNew 已置 dirty，autoName 不清净也不加重（保持原值）");
+  // 用户改名 → 人工态，autoName 不再覆盖
+  s = editorReducer(s, { type: "setName", name: "周末骑都江堰" });
+  assert.equal(s.nameManual, true);
+  s = editorReducer(s, { type: "autoName", name: "别的名字" });
+  assert.equal(s.name, "周末骑都江堰");
+  // 清空 → 解除人工，autoName 恢复
+  s = editorReducer(s, { type: "setName", name: "" });
+  assert.equal(s.nameManual, false);
+  s = editorReducer(s, { type: "autoName", name: suggestRoutebookName(s) });
+  assert.equal(s.name, "成都 → 都江堰 · 骑行");
+});
+
+test("draftNew 带名 / load 已存名 均视为人工命名", () => {
+  let s = editorReducer(emptyEditorState(), { type: "draftNew", name: "我的路书", mode: "driving" });
+  assert.equal(s.nameManual, true);
+  s = editorReducer(s, { type: "autoName", name: "x" });
+  assert.equal(s.name, "我的路书");
+  const loaded = editorReducer(emptyEditorState(), {
+    type: "load",
+    book: { id: 1, name: "旧书名", mode: "driving", geometry: { source: "engine", geojson: null }, points: [], stops: [] },
+  });
+  assert.equal(loaded.nameManual, true);
+  const loadedEmpty = editorReducer(emptyEditorState(), {
+    type: "load",
+    book: { id: 2, name: "", mode: "driving", geometry: { source: "engine", geojson: null }, points: [], stops: [] },
+  });
+  assert.equal(loadedEmpty.nameManual, false);
 });

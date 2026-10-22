@@ -125,6 +125,10 @@ class RouteBook(Base):
     loop: Mapped[bool] = mapped_column(Boolean, default=False)
     # 环绕中心（环要包围的湖心/景区中心，可无路网）：JSON {name,lat,lng}，无则 NULL。
     loop_center: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 计算快照（规划/保存时算过一次就留下来，列表不再重算）：JSON
+    # {computed_epoch, elevation: {profile,climbs,total_km,ascent_m,avg_slope_pct,max_slope_pct,difficulty}|null,
+    #  quality: {stars,overall,...}|null}。几何一变即重算（见 _refresh_routebook_stats）。
+    stats_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_epoch: Mapped[float] = mapped_column(Float, default=_now_epoch)
     updated_epoch: Mapped[float] = mapped_column(Float, default=_now_epoch)
 

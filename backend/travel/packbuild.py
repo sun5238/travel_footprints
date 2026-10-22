@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import math
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -308,6 +309,10 @@ def pbf_to_graph_multi(
     return osm_to_graph(read_path, py_bbox)
 
 
+# 进程内建图互斥（见 build_graph_subprocess 的串行化说明）。
+_BUILD_LOCK = threading.Lock()
+
+
 def build_graph_subprocess(
     pbfs: list[Path],
     bbox: tuple[float, float, float, float] | None,
@@ -328,7 +333,24 @@ def build_graph_subprocess(
 
     子进程退出即把建图峰值归还 OS；父进程只加载 CSR 数组（~百 MB）。
     失败抛 ``RuntimeError``（调用方按"建不出"处理）。
+
+    进程内**串行化**：预热任务（warm）与规划请求可能同时要建走廊图——两份 pyrosm
+    子进程并跑既抢 CPU（100MB PBF 通扫 ×2），又共享 osmium 工作目录（缓存/裁片
+    互踩）。后到的在这里排队，先到的建完走出，后到的走 `_corridor_hit` 缓存命中，
+    规划拿到现成图（而不是并发双建后一方失败 → 前端候选被误清）。
     """
+    with _BUILD_LOCK:
+        return _build_graph_subprocess_locked(pbfs, bbox, workdir, corridor=corridor)
+
+
+def _build_graph_subprocess_locked(
+    pbfs: list[Path],
+    bbox: tuple[float, float, float, float] | None,
+    workdir: Path | None,
+    *,
+    corridor: dict[str, Any] | None,
+) -> tuple[RoutingGraph, PoiSidecar | None]:
+    """`build_graph_subprocess` 的锁内主体（锁由调用方持有）。"""
     import os
     import shutil
     import subprocess

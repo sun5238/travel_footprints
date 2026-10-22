@@ -30,7 +30,7 @@ DASH_STATS_KEYS = {"cities_lit", "cities", "places", "visits", "media", "media_p
 # M4 路书（ADR-0008）
 ROUTEBOOK_HEADER_KEYS = {
     "id", "name", "mode", "mileage_km", "mileage_manual", "duration_min", "geometry",
-    "manual_segments", "loop", "loop_center", "created_epoch", "updated_epoch",
+    "manual_segments", "loop", "loop_center", "stats", "created_epoch", "updated_epoch",
 }
 ROUTEBOOK_KEYS = ROUTEBOOK_HEADER_KEYS | {"points", "stops"}
 POINT_KEYS = {"id", "seq", "name", "lat", "lng", "pos_kind", "stop_type", "stop_name", "stop_note"}

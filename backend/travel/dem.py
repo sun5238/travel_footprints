@@ -1,14 +1,14 @@
-"""DEM 惰性代理：本地 raw → 有界 LRU 磁盘缓存 → 在线 AWS Terrarium。
+"""DEM 惰性代理：有界 LRU 磁盘缓存 → 在线 AWS Terrarium（**唯一数据源，无构建期**）。
 
-背景（见 DESIGN §7.5/§11、计划 hashed-spinning-tulip）：3D 地形要全球可用，但全量离线
-省份 DEM 太贵（四川 30m 原始 ≈5.7GB）。故改为**惰性代理**：在线时看哪儿取哪儿，看过的
-自动落盘；磁盘缓存按 mtime 做 LRU、封顶 ``DEM_CACHE_MAX_BYTES``（默认 512MB），不随浏览无限增长。
+背景（见 DESIGN §7.5/§11、ADR-0009）：3D 地形要全球可用，但全量离线省份 DEM 太贵
+（四川 30m 原始 ≈5.7GB）。故改为**惰性代理**：在线时看哪儿取哪儿，看过的自动落盘；
+磁盘缓存按 mtime 做 LRU、封顶 ``DEM_CACHE_MAX_BYTES``（默认 512MB），不随浏览无限增长。
+坡面/坡度采样（``slope.py``）读**同一份** ``dem_cache``——单源，不再有构建期 raw 层。
 
 解析顺序（``resolve_tile``）：
-  ① ``<root>/tmp/terrain_zxy/{z}/{x}/{y}.png``  本地 raw（走廊内，构建期下，不计上限）
-  ② ``<root>/tmp/dem_cache/{z}/{x}/{y}.png``    持久 LRU 缓存（跨重启有效）
-  ③ 在线拉 terrarium → 校验 PNG → 原子写② → 回
-  ④ 失败/离线 → None（路由据 ``DEM_FLAT_FALLBACK`` 决定回平地占位 PNG 还是 204）
+  ① ``<root>/tmp/dem_cache/{z}/{x}/{y}.png``    持久 LRU 缓存（跨重启有效）
+  ② 在线拉 terrarium → 校验 PNG → 原子写① → 回
+  ③ 失败/离线 → None（路由据 ``DEM_FLAT_FALLBACK`` 决定回平地占位 PNG 还是 204）
 
 运行时**只依赖 stdlib + httpx/curl + PIL**：不 import pmtiles/numpy（``run.sh`` 的
 PYTHONPATH 指向另一个空 .pylibs，pmtiles 仅在 .pylibs 里、不可靠）。下载用 curl 子进程
@@ -22,6 +22,7 @@ import os
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .terrain import TERRAIN_URL_TMPL, _PNG_MAGIC, count_tiles, tile_range
@@ -34,16 +35,15 @@ DEM_CAP_ENV = "DEM_CACHE_MAX_BYTES"
 DEM_CAP_DEFAULT = 512 << 20  # 512 MB
 DEM_PREFETCH_MAX_TILES_ENV = "DEM_PREFETCH_MAX_TILES"
 DEM_PREFETCH_MAX_TILES = 1500  # 一次预取的瓦片预算（超出从最高 zoom 砍）
+DEM_PREFETCH_WORKERS_ENV = "DEM_PREFETCH_WORKERS"
+DEM_PREFETCH_WORKERS = 12  # 并发线程数：跨太平洋单 TCP 连接被掐（~2-4KB/s），实测 12 并发聚合 ~10 倍
 DEM_CAP_MIN_INTERVAL = 15.0  # 两次上限扫描的最小间隔（秒）
 _DEM_FETCH_TIMEOUT_S = 20
+_DEM_CONNECT_TIMEOUT_S = 8  # 先于总超时掐死连不上的情况，快速重试/回退
 
 
 def cache_dir(root: Path) -> Path:
     return Path(root) / "tmp" / "dem_cache"
-
-
-def raw_dir(root: Path) -> Path:
-    return Path(root) / "tmp" / "terrain_zxy"
 
 
 def _cache_path(root: Path, z: int, x: int, y: int) -> Path:
@@ -70,12 +70,7 @@ def _read_valid(p: Path) -> bytes | None:
 
 
 def read_local(root: Path, z: int, x: int, y: int) -> bytes | None:
-    """本地 raw（走廊内）→ 缓存；缓存命中刷新 mtime（LRU = 最近被服务，而非下载时刻崔）。"""
-    raw = raw_dir(root) / str(z) / str(x) / f"{y}.png"
-    if raw.exists():
-        b = _read_valid(raw)
-        if b is not None:
-            return b
+    """读本地 LRU 缓存；命中刷新 mtime（LRU = 最近被服务，而非下载时刻）。不联网。"""
     c = _cache_path(root, z, x, y)
     if c.exists():
         b = _read_valid(c)
@@ -93,6 +88,7 @@ def fetch_online(z: int, x: int, y: int) -> bytes | None:
     url = TERRAIN_URL_TMPL.format(z=z, x=x, y=y)
     r = subprocess.run(
         ["curl", "-sS", "--fail", "--retry", "2", "--retry-delay", "1",
+         "--connect-timeout", str(_DEM_CONNECT_TIMEOUT_S),
          "--max-time", str(_DEM_FETCH_TIMEOUT_S), url],
         capture_output=True,
     )
@@ -236,20 +232,28 @@ def prefetch_zooms(bbox: tuple[float, float, float, float], minzoom: int, maxzoo
 
 def prefetch(root: Path, bbox: tuple[float, float, float, float], minzoom: int,
              maxzoom: int, progress=None) -> dict[str, int]:
-    """按 bbox 预取（逐片走 resolve_tile，共用缓存/单飞）；返回 {minzoom,maxzoom,tiles,fetched}。"""
+    """按 bbox 预取（线程池并发逐片走 resolve_tile，共用缓存/单飞）。
+
+    并发收益来自链路：跨太平洋方向单 TCP 连接被掐在 ~2-4KB/s（每次还要付
+    6~21s TLS 握手），实测 12 并发聚合吞吐 ~10 倍。resolve_tile 单飞保证同
+    瓦片不会重复下载，线程池只是把不同瓦片的握手/传输摊开。
+    返回 {minzoom,maxzoom,tiles,fetched}。
+    """
     s, w, n, e = bbox
     lo, hi, total = prefetch_zooms(bbox, minzoom, maxzoom)
+    workers = max(1, int(os.environ.get(DEM_PREFETCH_WORKERS_ENV, DEM_PREFETCH_WORKERS)))
     done = 0
-    for z in range(lo, hi + 1):
-        x0, x1, y0, y1 = tile_range(s, w, n, e, z)
-        for x in range(x0, x1 + 1):
-            for y in range(y0, y1 + 1):
-                resolve_tile(root, z, x, y)
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        for z in range(lo, hi + 1):
+            x0, x1, y0, y1 = tile_range(s, w, n, e, z)
+            coords = [(z, x, y) for x in range(x0, x1 + 1) for y in range(y0, y1 + 1)]
+            # ex.map 保序串流，边完成边计进度 + 落缓存
+            for _ in ex.map(lambda c: resolve_tile(root, *c), coords):
                 done += 1
                 if progress and done % 50 == 0:
                     progress(done, total)
-        # 每层扫一次上限，防大预取冲过头
-        enforce_dem_cap(root)
+            # 每层扫一次上限，防大预取冲过头
+            enforce_dem_cap(root)
     enforce_dem_cap(root)
     return {"minzoom": lo, "maxzoom": hi, "tiles": total, "fetched": done}
 
@@ -264,7 +268,6 @@ __all__ = [
     "DEM_MIN_ZOOM",
     "DEM_MAX_ZOOM",
     "cache_dir",
-    "raw_dir",
     "resolve_tile",
     "read_local",
     "fetch_online",

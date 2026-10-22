@@ -53,7 +53,7 @@ def test_create_routebook_roundtrip(archive: Archive):
     # 列表视图不携带嵌套点集（详情才有），但共享头部字段
     assert set(listed[0]) == {
         "id", "name", "mode", "mileage_km", "mileage_manual", "duration_min", "geometry",
-        "manual_segments", "loop", "loop_center", "created_epoch", "updated_epoch",
+        "manual_segments", "loop", "loop_center", "stats", "created_epoch", "updated_epoch",
     }
 
 

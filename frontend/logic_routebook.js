@@ -16,7 +16,7 @@ const ROUTE_CAND_KEEP_ACTIONS = new Set([
   "clearRouteCandidates",
   "setRbPlaces",
   "setError",
-  "setNav",
+  "autoName", // 自动命名是派生值：绝不能清备选路线（否则每次补名都把候选冲掉）
   "saved",
 ]);
 
@@ -113,23 +113,6 @@ export function stopLabel(p) {
   return p && p.stop_type ? STOP_TYPE_LABELS[p.stop_type] || p.stop_type : null;
 }
 
-// 点位角色文案。**序号必须与面板模板逐字对齐**（app.js 的起点/途经/终点三行）：
-// 非环线面板渲染 points.slice(1,-1)、第 i 项写"途经 i+1"；环线渲染 points.slice(1)，
-// 同样写"途经 i+1"。两者换算到全数组下标都是 index，故这里直接用 index。
-export function markerRole(index, total, loopMode) {
-  if (loopMode) return index === 0 ? "环形起点" : `途经${index}`;
-  if (index === 0) return "起点";
-  if (index === total - 1) return "终点";
-  return `途经${index}`;
-}
-
-// 地图浮标文案："起点·广都"；未命名时只留角色（不留一个空的破折号）。
-export function markerLabel(point, index, total, loopMode) {
-  const role = markerRole(index, total, loopMode);
-  const name = ((point && point.name) || "").trim();
-  return name ? `${role}·${name}` : role;
-}
-
 // 后端 point → 编辑器点（snake → camel + hasCoords）
 export function normalizePoints(rawPoints) {
   return (rawPoints || []).map((p) => ({
@@ -185,6 +168,8 @@ export function emptyEditorState() {
   return {
     id: null,
     name: "",
+    // 名字人工态：非空名（用户输入/已存名）→ true，自动命名不覆盖；清空 → false，恢复自动。
+    nameManual: false,
     mode: "driving",
     loopMode: false, // 环线模式：起终点合并为单锚点，规划走 /planner/loop
     // 环绕中心（环线模式下）：一个"要被环包围的点"（景区/湖心），可无路网。
@@ -202,7 +187,6 @@ export function emptyEditorState() {
     durationMin: null, // 预估骑行/行驶时间（分钟）——随选线/规划刷新，随保存落库
     dirty: false,
     error: "",
-    nav: null,
     // 段级手绘覆盖 { "<minPointId>:<maxPointId>": {a,b,line} }——引擎基线上手绘段。
     manualSegments: {},
     // 路书编辑器当前地图所选城市（独立于看板 filters.cityId）。
@@ -258,6 +242,8 @@ export function editorReducer(state, action) {
         ...emptyEditorState(),
         id: book.id ?? null,
         name: book.name || "",
+        // 已存名视为人工命名：打开后自动命名不再覆盖（用户清空才恢复自动）。
+        nameManual: !!(book.name || "").trim(),
         mode: book.mode || "driving",
         // 环线模式：直接读显式字段（不再按几何首尾闭合反推）。
         loopMode: !!book.loop,
@@ -279,7 +265,14 @@ export function editorReducer(state, action) {
       };
     }
     case "setName":
-      return { ...s, name: action.name || "", dirty: true };
+      // 空名 = 解除人工态（自动命名恢复）；非空名 = 人工命名，自动不再覆盖。
+      return { ...s, name: action.name || "", nameManual: !!(action.name || "").trim(), dirty: true };
+    case "autoName":
+      // 自动命名（仅非人工态生效）：派生值不置 dirty，随下次正常保存一起落库。
+      // 名字没变直接返回原引用（本动作在白名单里 s===s0）→ 不触发响应式，杜绝
+      // "补名 watch ⇄ 派发" 互喂死循环。
+      if (s.nameManual || s.name === (action.name || s.name)) return s;
+      return { ...s, name: action.name || s.name };
     case "setMode": {
       return { ...s, mode: action.mode, dirty: true };
     }
@@ -588,9 +581,6 @@ export function editorReducer(state, action) {
       return { ...s, line: s.overrideGeo, source: "override", drawMode: false, dirty: true };
     case "clearOverride":
       return { ...s, overrideGeo: null, line: null, source: "engine", drawMode: false, dirty: true };
-    case "setNav":
-      // 导航交接结果：不视为"改动"（保持现有 dirty，不清不置）。
-      return { ...s, nav: action.nav };
     case "setError":
       // 提示语变化不是"改动"：保留原 dirty（此前会误清用户改动）。
       return { ...s, error: action.error || "" };
@@ -630,9 +620,11 @@ export function editorReducer(state, action) {
     }
     case "draftNew":
       // 列表"新建"→ 本地草稿（不进库，草稿→提交保存）：mode 在新建时定死并锁定。
+      // 新建表单带名 → 人工命名；留空 → 自动命名接管（app.js 的 watch 补名字）。
       return {
         ...emptyEditorState(),
         name: action.name || "",
+        nameManual: !!(action.name || "").trim(),
         mode: action.mode || "driving",
         dirty: true,
       };
@@ -769,6 +761,18 @@ export function smoothPathD(pts) {
     d += ` C ${fmt(c1x)} ${fmt(c1y)} ${fmt(c2x)} ${fmt(c2y)} ${fmt(pts[i + 1][0])} ${fmt(pts[i + 1][1])}`;
   }
   return d;
+}
+
+// 规划结果落地时该选哪条候选：用户在**请求在途期间**手选过（且索引仍有效）就沿用手选，
+// 否则回默认首条（0）。冷启动建图动辄十几到几十秒，这段"规划中"里用户完全可以去点别的
+// 备选；结果一落地就无条件顶回 #0，用户看到的就是"切换没成功"——而且因为缩放正好是
+// 等待期里最自然的操作，现象会显得"跟缩放有关"。
+// prevSel 为 null（首次规划 / 候选刚被清空过）或越界（新候选变少）时回 0。
+export function keepCandidateIdx(prevSel, count) {
+  const n = Number(count);
+  if (!Number.isInteger(n) || n <= 0) return 0;
+  const i = Number(prevSel);
+  return Number.isInteger(i) && i >= 0 && i < n ? i : 0;
 }
 
 // 多条候选线路 → 逐条切成「共用段 / 独有段」连续片段，供地图按 相同/不同 着色。
@@ -928,6 +932,30 @@ export function bboxOfLine(coords) {
   return [s, w, n, e];
 }
 
+// 沿途关键点按"沿路线累计里程"排序（起点→终点）。每个点投到折线最近顶点，取该顶点累计 km；
+// 无坐标的点排到末尾（保持各自相对顺序）。纯函数，不改入参。
+// coords=[[lng,lat],...]；landmarks=[{name,lat,lng,...}]。coords 不足 2 → 原样返回。
+export function orderLandmarksAlongRoute(coords, landmarks) {
+  const list = Array.isArray(landmarks) ? landmarks : [];
+  if (!Array.isArray(coords) || coords.length < 2 || list.length < 2) return list;
+  const cum = cumulativeKm(coords);
+  const pos = (p) => {
+    if (!p || p.lat == null || p.lng == null || p.lat === "" || p.lng === "") return Infinity;
+    const lat = Number(p.lat), lng = Number(p.lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return Infinity;
+    let best = Infinity, bestKm = Infinity;
+    for (let i = 0; i < coords.length; i++) {
+      const d = haversineKm(lat, lng, coords[i][1], coords[i][0]);
+      if (d < best) { best = d; bestKm = cum[i]; }
+    }
+    return bestKm;
+  };
+  return list
+    .map((p, i) => ({ p, i, km: pos(p) }))
+    .sort((a, b) => (a.km - b.km) || (a.i - b.i)) // 同里程按原序（稳定）
+    .map((x) => x.p);
+}
+
 // 质量评分星级：n(1..5) → 实心/空心星串；非数 → ""。
 // 越高越推荐，实心星从左往右填。纯函数，供 app.js 与测试复用。
 export function starsToHtml(n) {
@@ -936,4 +964,172 @@ export function starsToHtml(n) {
   if (!Number.isFinite(k)) return "";
   const full = Math.max(0, Math.min(5, k));
   return "★".repeat(full) + "☆".repeat(5 - full);
+}
+
+// 海拔剖面坐标轴：横轴=累计距离(km 刻度)，纵轴=海拔(m 刻度)。（自 app.js 迁入，输出不变）
+export function elevAxes({ W, H, pad, maxX, maxY, minY, sx, sy }) {
+  let out = "";
+  const plotB = H - pad, plotL = pad, plotR = W - pad, plotT = pad;
+  // 横轴距离刻度（5 等分）
+  const nx = 5;
+  let dots = "";
+  for (let i = 0; i <= nx; i++) {
+    const d = (maxX / nx) * i;
+    const x = sx(d);
+    dots += `<line x1="${x}" y1="${plotB}" x2="${x}" y2="${plotB + 4}" stroke="#999" stroke-width="1"/>`;
+    dots += `<text x="${x}" y="${H - 6}" font-size="10" fill="#666" text-anchor="middle">${i === nx ? Math.round(d) : (Math.round(d * 10) / 10)}</text>`;
+  }
+  out += `<line x1="${plotL}" y1="${plotB}" x2="${plotR}" y2="${plotB}" stroke="#888" stroke-width="1"/>`;
+  out += dots;
+  // 纵轴海拔刻度（≤6 等分）
+  const ny = 6;
+  let iy = "";
+  for (let i = 0; i <= ny; i++) {
+    const e = minY + ((maxY - minY) * i) / ny;
+    const y = sy(e);
+    iy += `<line x1="${plotL - 4}" y1="${y}" x2="${plotL}" y2="${y}" stroke="#999" stroke-width="1"/>`;
+    iy += `<text x="${plotL - 7}" y="${y + 3}" font-size="10" fill="#666" text-anchor="end">${Math.round(e)}</text>`;
+  }
+  out += `<line x1="${plotL}" y1="${plotB}" x2="${plotL}" y2="${plotT}" stroke="#888" stroke-width="1"/>`;
+  out += iy;
+  out += `<text x="${plotR + 24}" y="${H - 6}" font-size="10" fill="#666" text-anchor="middle">km</text>`;
+  return out;
+}
+
+// 海拔剖面渲染（纯函数，编辑器与列表预览共用）：profile = /planner/profile 或
+// /routebooks/{id}/elevation-profile 的响应对象。pts<2 → {svg:"",text:蛋糕文案}；
+// profile 缺失 → null。opts.highlightIdx = 当前高亮爬坡单元下标（编辑器点选行时由
+// 包装层传 rbClimbHlIdx；预览传 null → 全部淡色带无加深）。
+export function renderElevSvg(profile, opts = {}) {
+  const p = profile;
+  if (!p || !p.profile) return null;
+  const pts = p.profile.filter((x) => x.ele != null);
+  if (pts.length < 2) {
+    return {
+      svg: "",
+      text: `全程 ${p.total_km ?? "—"} km · 爬升 —（海拔未取得/未开启） · 难度 ${p.difficulty ?? "—"}`,
+    };
+  }
+  const W = 560, H = 190, pad = 26;
+  const maxX = Math.max(...pts.map((x) => x.d_km), 1);
+  const minY = Math.min(...pts.map((x) => x.ele));
+  const maxY = Math.max(...pts.map((x) => x.ele));
+  const spanY = maxY - minY || 1;
+  const sx = (d) => (W - 2 * pad) * (d / maxX) + pad;
+  const sy = (e) => (H - 2 * pad) * (1 - (e - minY) / spanY) + pad;
+  const xy = pts.map((x) => [sx(x.d_km), sy(x.ele)]);
+  const curve = smoothPathD(xy); // 平滑曲线 path d
+  const area = `${curve} L ${xy[xy.length - 1][0].toFixed(1)} ${H - pad} L ${xy[0][0].toFixed(1)} ${H - pad} Z`;
+  // 爬坡单元：距离区间淡色带 + 峰顶带序号圆点（序号与列表一致；highlightIdx 命中的加深）
+  const climbs = (p.climbs || []).filter((c) => c.d1_km <= maxX + 1e-6);
+  const hl = opts.highlightIdx ?? null;
+  let bands = "";
+  let marks = "";
+  climbs.forEach((c, k) => {
+    const active = hl === k;
+    const x0 = sx(c.d0_km);
+    const x1 = Math.max(x0 + 1, sx(c.d1_km));
+    bands += `<rect x="${x0.toFixed(1)}" y="${pad}" width="${(x1 - x0).toFixed(1)}" height="${(H - 2 * pad).toFixed(1)}" fill="rgba(225,29,72,${active ? 0.18 : 0.06})"/>`;
+    let pk = pts[0];
+    for (const q of pts) if (Math.abs(q.d_km - c.d1_km) < Math.abs(pk.d_km - c.d1_km)) pk = q;
+    const cx = Math.min(W - pad - 8, Math.max(pad + 8, sx(pk.d_km)));
+    const cy = Math.max(pad + 7, sy(pk.ele));
+    marks += `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="7" fill="${active ? "#e11d48" : "#fff"}" stroke="#e11d48" stroke-width="1.5"/><text x="${cx.toFixed(1)}" y="${(cy + 3.2).toFixed(1)}" font-size="9" fill="${active ? "#fff" : "#e11d48"}" text-anchor="middle" font-weight="600">${k + 1}</text>`;
+  });
+  const svg = `<svg viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg" style="max-width:100%">
+        ${bands}
+        <path d="${area}" fill="rgba(99,141,224,0.16)" stroke="none"/>
+        <path d="${curve}" fill="none" stroke="#3b6fd4" stroke-width="2" stroke-linejoin="round"/>
+        ${marks}
+        ${elevAxes({ W, H, pad, maxX, maxY, minY, sx, sy })}
+      </svg>`;
+  const ascent = p.ascent_m != null ? `${p.ascent_m} m` : "—（海拔未取得）";
+  const slopeTxt =
+    p.avg_slope_pct != null
+      ? ` · 平均坡度 ${p.avg_slope_pct} % · 最大 ${p.max_slope_pct} %`
+      : "";
+  return { svg, text: `全程 ${p.total_km} km · 爬升 ${ascent}${slopeTxt} · 难度 ${p.difficulty}` };
+}
+
+// 路线缩略图（纯函数，零请求）：已存几何 LineString coordinates → 北向上的等比 SVG 折线。
+// 抽稀保首尾（maxPts 封顶防大几何卡顿）；环线把首点接回尾点闭合，只画起点标（终点与起点重合）。
+// 坐标无效/不足/退化成单点 → ""（模板按空串隐藏）。
+export function thumbSvgHtml(coords, opts = {}) {
+  const W = opts.width ?? 280, H = opts.height ?? 140, pad = opts.pad ?? 10;
+  const maxPts = opts.maxPts ?? 120;
+  const closed = !!opts.closed;
+  const bbox = bboxOfLine(coords);
+  if (!bbox) return "";
+  const [south, west, north, east] = bbox;
+  // 抽稀：等步长取样，再补回末点（保端头形状）
+  const stride = Math.max(1, Math.ceil(coords.length / maxPts));
+  const thinned = coords.filter((_c, i) => i % stride === 0);
+  const last = coords[coords.length - 1];
+  if (thinned[thinned.length - 1] !== last) thinned.push(last);
+  if (closed) thinned.push(coords[0]); // 闭合：首点接回尾点
+  // 等比投影：中纬度余弦修正经度（等距圆柱近似）；y 显式反向 = 北向上
+  const kx = Math.cos((((south + north) / 2) * Math.PI) / 180) || 1;
+  const dxs = (east - west) * kx, dys = north - south;
+  if (dxs <= 0 && dys <= 0) return ""; // 全部点重合，退化成单点画不出线
+  const scale = Math.min(
+    dxs > 0 ? (W - 2 * pad) / dxs : Infinity,
+    dys > 0 ? (H - 2 * pad) / dys : Infinity
+  );
+  const ox = (W - dxs * scale) / 2, oy = (H - dys * scale) / 2; // bbox 居中
+  const px = (c) => ox + (c[0] - west) * kx * scale;
+  const py = (c) => oy + dys * scale - (c[1] - south) * scale; // 北向上：lat 越大 y 越小
+  const pts = thinned.map((c) => `${px(c).toFixed(1)},${py(c).toFixed(1)}`);
+  const first = coords[0], lastc = coords[coords.length - 1];
+  const startMark = `<circle cx="${px(first).toFixed(1)}" cy="${py(first).toFixed(1)}" r="4" fill="#16a34a" stroke="#fff" stroke-width="1.5"/>`;
+  const endMark = closed
+    ? ""
+    : `<rect x="${(px(lastc) - 3.5).toFixed(1)}" y="${(py(lastc) - 3.5).toFixed(1)}" width="7" height="7" fill="#dc2626" stroke="#fff" stroke-width="1.5" rx="1"/>`;
+  return `<svg viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:auto;display:block">
+      <polyline points="${pts.join(" ")}" fill="none" stroke="#3b6fd4" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+      ${startMark}${endMark}
+    </svg>`;
+}
+
+// 自动命名（纯函数）：起终点 + 类型（环线）+ 模式组合出默认路书名。
+// state = 编辑器状态（用 mode/loop/loopMode/points）。给不出建议 → ""（调用方保留原值）。
+//   - 环线：      「黑龙滩 环线 · 骑行」
+//   - 普通：      「成都 → 都江堰 · 骑行」（起终点同名 → 「成都 往返 · 骑行」）
+//   - 有途经点：  追加「（2 途经）」
+// 只用有名字的点；名字全空的点不参与。
+export function suggestRoutebookName(state) {
+  const s = state || {};
+  const named = (s.points || []).map((p) => (p && p.name || "").trim()).filter(Boolean);
+  if (!named.length) return "";
+  const start = named[0];
+  const end = named[named.length - 1];
+  const mode = modeLabel(s.mode);
+  const isLoop = !!(s.loop || s.loopMode);
+  let base;
+  if (isLoop) base = `${start} 环线 · ${mode}`;
+  else if (named.length === 1) return ""; // 普通线只有一个命名点，起终点都不成对
+  else base = start === end ? `${start} 往返 · ${mode}` : `${start} → ${end} · ${mode}`;
+  const via = (s.points || []).length - (isLoop ? 1 : 2);
+  return via > 0 ? `${base}（${via} 途经）` : base;
+}
+
+// 列表组合过滤（纯函数）：模式 + 距离区间 [distMin, distMax]（km，null/空 = 该侧无界）。
+//   - mileage_km == null 的书：任一侧给了距离界 → 排除（未知距离不硬塞进区间）。
+//   - 输入为字符串（input 事件）时转 Number，非法/空串视为无界。
+// 返回新数组，不改入参。
+export function filterRoutebooks(list, filters = {}) {
+  const mode = filters.mode || "";
+  const distMin = filters.distMin != null && filters.distMin !== "" ? Number(filters.distMin) : null;
+  const distMax = filters.distMax != null && filters.distMax !== "" ? Number(filters.distMax) : null;
+  const hasDist = Number.isFinite(distMin) || Number.isFinite(distMax);
+  const num = (v) => (v != null && Number.isFinite(Number(v)) ? Number(v) : null);
+  return (list || []).filter((b) => {
+    if (mode && b.mode !== mode) return false;
+    if (hasDist) {
+      const km = num(b.mileage_km);
+      if (km == null) return false;
+      if (Number.isFinite(distMin) && km < distMin) return false;
+      if (Number.isFinite(distMax) && km > distMax) return false;
+    }
+    return true;
+  });
 }

@@ -847,48 +847,6 @@ button.sec {
   background: #0d9488;
 }
 
-/* 路书编辑器：点位浮标（角色·名字）。根元素由 maplibre 定位（.maplibregl-marker 是
-   position:absolute），故此处**不要**再设 position——style.css 在 maplibre-gl.css
-   之前加载，同权重后写的会赢，设了反而把定位规则顶掉。 */
-.rb-marker {
-  width: 16px;
-  height: 16px;
-}
-
-.rb-marker-dot {
-  position: absolute;
-  inset: 1px;
-  border-radius: 50%;
-  background: #2563eb;
-  border: 2px solid #fff;
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.25);
-}
-
-.rb-marker--override .rb-marker-dot {
-  background: #0d9488;
-}
-
-.rb-marker--loop-center .rb-marker-dot {
-  background: #f97316;
-}
-
-/* 标签不吃事件：挡住地图点击/拖拽就没法在点旁边操作了。 */
-.rb-marker-label {
-  position: absolute;
-  left: 16px;
-  top: 50%;
-  transform: translateY(-50%);
-  white-space: nowrap;
-  font-size: 11px;
-  line-height: 1.5;
-  color: #1f2937;
-  background: rgba(255, 255, 255, 0.88);
-  border-radius: 6px;
-  padding: 0 5px;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.15);
-  pointer-events: none;
-}
-
 /* 路书编辑器：沿途关键点（常驻胶囊卡片）。整体不吃事件——它铺在地图上方，
    收事件就等于把地图操作全挡住了。 */
 .rb-landmarks {
@@ -905,6 +863,9 @@ button.sec {
   align-items: center;
   transform: translate(0, -50%);
   white-space: nowrap;
+  /* 类别主色（--lm）与药丸浅描边色（--lm-soft）：街道蓝 / 景点琥珀，见下方两行定义 */
+  --lm: #2563eb;
+  --lm-soft: rgba(37, 99, 235, 0.28);
 }
 
 /* 靠右边缘放不下时翻到点的左侧（flex 反向，圆点仍贴着坐标点） */
@@ -913,36 +874,45 @@ button.sec {
   transform: translate(-100%, -50%);
 }
 
+/* 贴坐标的小标记：白芯 + 类别色描边的"宝石点"，柔光、不压路网线 */
 .rb-landmark-dot {
   flex: none;
-  width: 9px;
-  height: 9px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
-  border: 2px solid #fff;
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.25);
+  background: #fff;
+  border: 2px solid var(--lm);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.2);
 }
 
+/* 引线：类别色到透明的渐隐，把视线从点自然领到字（翻面时镜像渐变方向） */
 .rb-landmark-lead {
   flex: none;
-  width: 10px;
-  height: 1px;
+  width: 12px;
+  height: 1.5px;
+  background: linear-gradient(90deg, var(--lm), transparent);
 }
+.rb-landmark--flip .rb-landmark-lead { transform: scaleX(-1); }
 
+/* 白瓷药丸：毛玻璃浮层 + 深色字（老版实心深底白字在浅底图上又重又硬），
+   左端一圈类别色由 1px 描边透出来，安静地浮在路上方 */
 .rb-landmark-pill {
   font-size: 11px;
-  line-height: 1.6;
-  padding: 1px 7px;
+  line-height: 1.5;
+  padding: 2px 9px;
   border-radius: 999px;
-  color: #fff;
+  color: #1f2937;
+  background: rgba(255, 255, 255, 0.9);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  border: 1px solid var(--lm-soft);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.16);
 }
 
-.rb-landmark--road .rb-landmark-dot { background: #2563eb; }
-.rb-landmark--road .rb-landmark-lead { background: #93c5fd; }
-.rb-landmark--road .rb-landmark-pill { background: rgba(37, 99, 235, 0.92); }
-
-.rb-landmark--spot .rb-landmark-dot { background: #ea580c; }
-.rb-landmark--spot .rb-landmark-lead { background: #fdba74; }
-.rb-landmark--spot .rb-landmark-pill { background: rgba(234, 88, 12, 0.92); }
+.rb-landmark--spot {
+  --lm: #d97706;
+  --lm-soft: rgba(217, 119, 6, 0.32);
+}
 
 /* 路书编辑器：浮动撤销条（最近一次地图加点可秒撤销，不进列表的轻量取消路径） */
 .rb-undo-toast {
@@ -1003,6 +973,121 @@ button.sec {
 .rb-seg-panel button {
   padding: 3px 12px;
   font-size: 12px;
+}
+
+/* 调试坐标（设置→显示→调试开关，默认开）：各地名输入框正下方显示该点经纬度，用于定位问题 */
+.rb-coord-line {
+  margin-top: 3px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: var(--muted);
+  user-select: text;
+}
+
+/* 路书列表：点行头展开详情（手风琴，一次一本） */
+.rb-list-head {
+  cursor: pointer;
+}
+
+/* 列表行内小徽章：骑行星标（金色实心星）与难度文本（来自已存计算快照，随列表秒出） */
+.rb-row-stars {
+  color: #b8860b;
+  font-size: 12px;
+  flex: 0 0 auto;
+}
+
+.rb-caret {
+  flex: 0 0 auto;
+  width: 12px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.rb-preview {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+  font-size: 12px;
+}
+
+.rb-preview-row {
+  display: flex;
+  gap: 8px;
+  line-height: 1.8;
+}
+
+.rb-preview-row > span:first-child {
+  flex: 0 0 68px;
+  color: var(--muted);
+}
+
+.rb-preview-row > span:last-child {
+  flex: 1 1 auto;
+  min-width: 0;
+  word-break: break-word;
+}
+
+/* 路书页左右两列：左 = 新建 + 筛选（窄栏、随滚动吸顶），右 = 列表（吃掉剩余宽） */
+.routebooks .rb-split {
+  display: flex;
+  gap: 14px;
+  padding: 14px;
+  align-items: flex-start;
+}
+
+.rb-split .rb-create-col {
+  flex: 0 0 240px;
+  position: sticky;
+  top: 14px;
+}
+
+.rb-split .rb-list-col {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+@media (max-width: 900px) {
+  .routebooks .rb-split {
+    flex-direction: column;
+  }
+
+  .rb-split .rb-create-col {
+    position: static;
+  }
+}
+
+/* 展开预览两栏：左=小地图+信息行，右=海拔剖面（窄屏折行）。右栏吃更多宽，图表拉满不留白 */
+.rb-preview-grid {
+  display: flex;
+  gap: 16px;
+  flex-wrap: wrap;
+  align-items: flex-start;
+}
+
+.rb-preview-grid > .rb-preview-info {
+  flex: 1 1 300px;
+  min-width: 0;
+}
+
+.rb-preview-grid > .rb-preview-elev {
+  flex: 1.4 1 360px;
+  min-width: 0;
+}
+
+/* 海拔剖面：SVG 撑满所在栏（viewBox 等比缩放），避免右侧大片空白 */
+.rb-preview-elev .rb-elev-svg svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+/* 路线小地图容器（真·本地矢量底图，与编辑器同款；SVG 折线兜底时同容器） */
+.rb-thumb {
+  margin-bottom: 6px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 4px;
+  overflow: hidden;
 }
 
 /* 赛段信息表 */

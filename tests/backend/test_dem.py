@@ -31,8 +31,8 @@ def _put(root, rel: str, blob: bytes):
 
 
 # ---- HTTP 契约 ----
-def test_local_raw_hit_no_network(client, data_root, monkeypatch):
-    _put(data_root, "terrain_zxy/10/1/1.png", _terrarium_png(1234))
+def test_cache_hit_no_network(client, data_root, monkeypatch):
+    _put(data_root, "dem_cache/10/1/1.png", _terrarium_png(1234))
 
     def _boom(*_a, **_k):
         raise AssertionError("本地命中不应触网")
@@ -134,11 +134,12 @@ def test_enforce_cap_env_override(data_root, monkeypatch):
     assert not p.exists()
 
 
-def test_enforce_cap_never_touches_raw(data_root):
-    raw = _put(data_root, "terrain_zxy/13/0/0.png", _terrarium_png())
-    dem.store_cached(data_root, 9, 0, 0, _terrarium_png())
-    dem.enforce_dem_cap(data_root, max_bytes=1)
-    assert raw.exists()
+def test_enforce_cap_env_override_keeps_valid(data_root, monkeypatch):
+    """驱逐只动超限的旧瓦片；上限内不动（raw 层已移除，缓存是唯一数据面）。"""
+    a = _put(data_root, "dem_cache/9/0/0.png", _terrarium_png())
+    b = _put(data_root, "dem_cache/10/0/0.png", _terrarium_png())
+    dem.enforce_dem_cap(data_root, max_bytes=10 * len(_terrarium_png()))
+    assert a.exists() and b.exists()
 
 
 # ---- 预取 ----

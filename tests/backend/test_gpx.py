@@ -1,4 +1,4 @@
-"""S5: GPX 1.1 `<rte>` 导出纯函数（含无坐标点跳过与 XML 转义）。"""
+"""S5: GPX 1.1 `<rte>` 导出纯函数（含无坐标点跳过与 XML 转义）+ 导出端点。"""
 
 from __future__ import annotations
 
@@ -57,3 +57,24 @@ def test_xml_escaping_of_special_chars():
     # 原文 XML 不含裸 & / <（已转义）
     xml_text = routebook_to_gpx("成都骑行", PTS)
     assert "&堰" not in xml_text and "<桥>" not in xml_text
+
+
+# ---------- API ----------
+
+def test_export_gpx_api(client):
+    book = client.post(
+        "/api/routebooks",
+        json={"name": "骑行", "mode": "cycling",
+              "points": [{"name": "S", "lat": 30.0, "lng": 100.0, "pos_kind": "exact"},
+                         {"name": "E", "lat": 30.0, "lng": 100.03, "pos_kind": "exact"}]},
+    ).json()
+    resp = client.get(f"/api/routebooks/{book['id']}/export.gpx")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/xml")
+    assert b"<rte>" in resp.content and b"<rtept" in resp.content
+
+
+def test_export_gpx_api_missing_400(client):
+    resp = client.get("/api/routebooks/999999/export.gpx")
+    assert resp.status_code == 400
+    assert "路书不存在" in resp.json()["detail"]

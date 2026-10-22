@@ -1,9 +1,6 @@
-# 构建时可选在线依赖（M4 路网包 + 等高线）；运行时惰性导入，不装不影响 app。
-# pyrosm  → PBF→RoutingGraph（build-routing-pack.sh）
-# numpy    → 等高线提取等数值计算（matplotlib 的伴生依赖，显式声明防缺）
+# 可选依赖（示例网构建 + 测试 fixture）；运行时惰性导入，不装不影响 app。
+# pyrosm   → PBF→RoutingGraph（示例网构建）
 # pmtiles  → **仅测试**构造 pmtiles fixture（生产码不再用；DEM 已改走后端 /api/dem 代理，无 terrain.pmtiles）
-# matplotlib → 从 raw DEM 提等高线（contours.py；构建时）
+# 注：numpy / matplotlib 随等高线模块（contours.py）一并移除——已无构建期。
 pyrosm
-numpy
 pmtiles
-matplotlib

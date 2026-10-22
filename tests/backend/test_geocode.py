@@ -198,7 +198,15 @@ def test_reverse_geocode_failure_returns_none(monkeypatch):
     assert asyncio.run(gc.reverse_geocode(None, None)) is None  # null 坐标不回退
 
 
-def _ele_resp(elevations):
+def _ele_resp_openmeteo(elevations):
+    class R:
+        def raise_for_status(self): return None
+        def json(self):
+            return {"elevation": list(elevations)}
+    return R()
+
+
+def _ele_resp_opentopo(elevations):
     class R:
         def raise_for_status(self): return None
         def json(self):
@@ -206,15 +214,61 @@ def _ele_resp(elevations):
     return R()
 
 
-def test_fetch_elevations_batch(monkeypatch):
+def test_fetch_elevations_open_meteo_primary(monkeypatch):
+    """主源 open-meteo：latitude/longitude 逗号批量，形状对齐返回。"""
     got = {}
+
     async def fake_get(self, url, params=None, headers=None):
-        got["locations"] = params["locations"]
-        return _ele_resp([500, 510, None])
+        got["url"] = url
+        got["params"] = params
+        return _ele_resp_openmeteo([500, 510, None])
     monkeypatch.setattr(gc.httpx.AsyncClient, "get", fake_get)
     out = asyncio.run(gc.fetch_elevations([(30.5, 104.0), (30.6, 104.1), (30.7, 104.2)]))
     assert out == [500.0, 510.0, None]
-    assert got["locations"] == "30.50000,104.00000|30.60000,104.10000|30.70000,104.20000"
+    assert got["url"] == gc.OPEN_METEO_URL
+    assert got["params"]["latitude"] == "30.50000,30.60000,30.70000"
+    assert got["params"]["longitude"] == "104.00000,104.10000,104.20000"
+
+
+def test_fetch_elevations_chunks_over_100(monkeypatch):
+    """批量上限 100：150 点 → 两次请求，拼接对齐。"""
+    calls = {"n": 0}
+
+    async def fake_get(self, url, params=None, headers=None):
+        calls["n"] += 1
+        return _ele_resp_openmeteo([100] * len(params["latitude"].split(",")))
+    monkeypatch.setattr(gc.httpx.AsyncClient, "get", fake_get)
+    out = asyncio.run(gc.fetch_elevations([(30.0 + i * 0.001, 104.0) for i in range(150)]))
+    assert calls["n"] == 2
+    assert out == [100.0] * 150
+
+
+def test_fetch_elevations_falls_back_to_opentopo(monkeypatch):
+    """open-meteo 挂 → 回退 OpenTopoData，契约不变。"""
+    got = {}
+
+    async def fake_get(self, url, params=None, headers=None):
+        if "open-meteo" in url:
+            raise RuntimeError("open-meteo down")
+        got["locations"] = params["locations"]
+        return _ele_resp_opentopo([500, 510])
+    monkeypatch.setattr(gc.httpx.AsyncClient, "get", fake_get)
+    out = asyncio.run(gc.fetch_elevations([(30.5, 104.0), (30.6, 104.1)]))
+    assert out == [500.0, 510.0]
+    assert got["locations"] == "30.50000,104.00000|30.60000,104.10000"
+
+
+def test_fetch_elevations_open_meteo_malformed_falls_back(monkeypatch):
+    """open-meteo 200 但形状不对（无 elevation 列表）→ 回退而不是返回假数据。"""
+    class R:
+        def raise_for_status(self): return None
+        def json(self): return {"error": "bogus"}
+
+    async def fake_get(self, url, params=None, headers=None):
+        return R() if "open-meteo" in url else _ele_resp_opentopo([500])
+    monkeypatch.setattr(gc.httpx.AsyncClient, "get", fake_get)
+    out = asyncio.run(gc.fetch_elevations([(30.5, 104.0)]))
+    assert out == [500.0]
 
 
 def test_fetch_elevations_failure_returns_none(monkeypatch):

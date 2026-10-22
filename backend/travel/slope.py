@@ -1,41 +1,62 @@
-"""用本地 DEM 沿路线算坡度/海拔剖面——路书路线"按坡度着色"与"海拔曲线 + 爬坡单元"共用。
+"""用本地 DEM 缓存沿路线算坡度/海拔剖面——路书路线"按坡度着色"与"海拔曲线 + 爬坡单元"共用。
 
-DEM 来源：``<data_root>/tmp/terrain_zxy/<z>/<x>/<y>.png``（terrarium 编码的**原始**高程瓦片）。
-（已无预放大包：2D 山影/3D 均走 ``/api/dem`` 代理的 raw；此处读本地 raw，z13 采样算坡度/海拔。）
+DEM 来源：``<data_root>/tmp/dem_cache/<z>/<x>/<y>.png``（terrarium 编码瓦片）——**与
+``/api/dem`` 惰性代理共用同一份 LRU 缓存**（ADR-0009：无构建期，单源）。采样只读本地缓存、
+**绝不联网**；缓存里没有就返回 None（保存快照据此判"无高程"，不落库、不出网）。
 
-- ``sample(lat, lng, tiles_dir, z)``：最近邻取像素高程(m)（带瓦片缓存）。
-- ``sample_avg(lat, lng, tiles_dir, z, half)``：中心周围 (2half+1)² 像素平均 → 抗单像素噪声。
-- ``route_grades(segments, tiles_dir, step_m)``：把路线按 step_m 等距细分，逐小段算坡度(%)。
-- ``route_profile(coords, tiles_dir, step_m)``：沿路线等距重采样 → 剖面 [{d_km, ele}]。
+- ``sample(lat, lng, dem_root, zooms)``：最近邻取像素高程(m)（带瓦片缓存）。
+- ``sample_avg(lat, lng, dem_root, zooms, half)``：中心周围 (2half+1)² 像素平均 → 抗单像素噪声。
+- ``route_grades(segments, dem_root, step_m)``：把路线按 step_m 等距细分，逐小段算坡度(%)。
+- ``route_profile(coords, dem_root, step_m)``：沿路线等距重采样 → 剖面 [{d_km, ele}]。
 - ``box_smooth`` / ``detect_climbs``：纯函数——剖面平滑 + 连续上升段（谷→峰）检测爬坡单元。
+
+缓存只存 z8-11（见 ``dem.DEM_MIN_ZOOM/DEM_MAX_ZOOM``）；采样从 z11 起逐档回退到 z8，
+哪一档的瓦片在本地就用哪一档（走廊预取通常把 z11 也灌进来，故多为 z11）。
 """
 
 from __future__ import annotations
 
 import math
+import threading
+from collections import OrderedDict
 from pathlib import Path
 
-_TILE_CACHE: dict[tuple, object] = {}
+# 采样 zoom：高→低逐档回退。与 dem.DEM_MIN_ZOOM/DEM_MAX_ZOOM(8..11) 对应；不 import dem
+# 以保持本模块纯 PIL、零运行时依赖（.pylibs 无 numpy）。
+DEM_SAMPLE_ZOOMS = (11, 10, 9, 8)
+
+# 解码后的瓦片图缓存（有界 LRU）。256×256 RGB ≈ 200KB/张；一条 100km 路线要读上千张，
+# 无界会随请求累积到 GB 级，故封顶并淘汰最久未用的（sync 端点跑线程池，加锁防并发改字典）。
+_TILE_CACHE: "OrderedDict[tuple, object]" = OrderedDict()
+_TILE_CACHE_MAX = 256
+_TILE_CACHE_LOCK = threading.Lock()
 
 
-def _tile_image(tiles_dir: Path, z: int, x: int, y: int):
-    """读 terrarium PNG 为 PIL Image（纯 PIL，不用 numpy——运行时 .pylibs 没 numpy）。"""
-    key = (str(tiles_dir), z, x, y)
-    if key in _TILE_CACHE:
-        return _TILE_CACHE[key]
-    png = tiles_dir / str(z) / str(x) / f"{y}.png"
-    img = None
-    if png.exists():
-        try:
-            import io
+def _tile_image(dem_root: Path, z: int, x: int, y: int):
+    """读 terrarium PNG 为 PIL Image（纯 PIL，不用 numpy）。**只缓存命中**——缓存瓦片
+    会随时间被在线代理补进来，缓存 miss 会失效，故 miss 不落缓存（下次重试即可）。"""
+    key = (str(dem_root), z, x, y)
+    with _TILE_CACHE_LOCK:
+        img = _TILE_CACHE.get(key)
+        if img is not None:
+            _TILE_CACHE.move_to_end(key)  # LRU：命中挪到末尾
+            return img
+    png = dem_root / str(z) / str(x) / f"{y}.png"
+    if not png.exists():
+        return None
+    try:
+        import io
 
-            from PIL import Image
+        from PIL import Image
 
-            img = Image.open(io.BytesIO(png.read_bytes())).convert("RGB")
-            img.load()
-        except Exception:
-            img = None
-    _TILE_CACHE[key] = img
+        img = Image.open(io.BytesIO(png.read_bytes())).convert("RGB")
+        img.load()
+    except Exception:
+        return None
+    with _TILE_CACHE_LOCK:
+        _TILE_CACHE[key] = img
+        while len(_TILE_CACHE) > _TILE_CACHE_MAX:
+            _TILE_CACHE.popitem(last=False)  # 淘汰最久未用
     return img
 
 
@@ -55,43 +76,51 @@ def _decode(r: int, g: int, b: int) -> float:
     return float(r * 256 + g + b / 256.0 - 32768.0)
 
 
-def sample(lat: float, lng: float, tiles_dir: Path, z: int = 13) -> float | None:
-    """最近邻采样该点高程(m)。terrarium 解码：(R*256 + G + B/256) - 32768。"""
-    x, y, col, row = _pixel(lat, lng, z)
-    img = _tile_image(tiles_dir, z, x, y)
-    if img is None:
-        return None
-    try:
-        r, g, b = img.getpixel((min(255, int(col)), min(255, int(row))))
-        return _decode(r, g, b)
-    except Exception:
-        return None
+def sample(lat: float, lng: float, dem_root: Path, zooms: tuple[int, ...] = DEM_SAMPLE_ZOOMS) -> float | None:
+    """最近邻采样该点高程(m)。terrarium 解码：(R*256 + G + B/256) - 32768。
+
+    逐档回退：从 zooms 里最高档起，哪档本地有瓦片就用哪档；全无 → None（不联网）。
+    """
+    for z in zooms:
+        x, y, col, row = _pixel(lat, lng, z)
+        img = _tile_image(dem_root, z, x, y)
+        if img is None:
+            continue
+        try:
+            r, g, b = img.getpixel((min(255, int(col)), min(255, int(row))))
+            return _decode(r, g, b)
+        except Exception:
+            continue
+    return None
 
 
-def sample_avg(lat: float, lng: float, tiles_dir: Path, z: int = 13, half: int = 2) -> float | None:
+def sample_avg(
+    lat: float, lng: float, dem_root: Path, zooms: tuple[int, ...] = DEM_SAMPLE_ZOOMS, half: int = 2
+) -> float | None:
     """中心像素周围 (2*half+1)² 有效像素平均高程(m)——抗单像素噪声。
 
-    z13 在成都纬度约 16m/px，half=2 → 约 80m 窗（远小于 256px 瓦片，跨瓦片边界忽略）。
-    无瓦片/无有效像素 → None。
+    逐档回退（见 ``sample``）。z11 在成都纬度约 66m/px，half=2 → 约 330m 窗（远小于
+    256px 瓦片，跨瓦片边界忽略；下游还有 ~500m 箱型平滑）。无瓦片/无有效像素 → None。
     """
-    x, y, col, row = _pixel(lat, lng, z)
-    img = _tile_image(tiles_dir, z, x, y)
-    if img is None:
-        return None
-    c0, r0 = int(col), int(row)
-    vals: list[float] = []
-    for dr in range(-half, half + 1):
-        for dc in range(-half, half + 1):
-            cc = min(255, max(0, c0 + dc))
-            rr = min(255, max(0, r0 + dr))
-            try:
-                r, g, b = img.getpixel((cc, rr))
-                vals.append(_decode(r, g, b))
-            except Exception:
-                continue
-    if not vals:
-        return None
-    return sum(vals) / len(vals)
+    for z in zooms:
+        x, y, col, row = _pixel(lat, lng, z)
+        img = _tile_image(dem_root, z, x, y)
+        if img is None:
+            continue
+        c0, r0 = int(col), int(row)
+        vals: list[float] = []
+        for dr in range(-half, half + 1):
+            for dc in range(-half, half + 1):
+                cc = min(255, max(0, c0 + dc))
+                rr = min(255, max(0, r0 + dr))
+                try:
+                    r, g, b = img.getpixel((cc, rr))
+                    vals.append(_decode(r, g, b))
+                except Exception:
+                    continue
+        if vals:
+            return sum(vals) / len(vals)
+    return None
 
 
 def _haversine_m(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
@@ -103,7 +132,7 @@ def _haversine_m(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     return 2 * r * math.asin(min(1.0, math.sqrt(a))) * 1000.0
 
 
-def route_grades(segments, tiles_dir: Path, step_m: float = 120.0, z: int = 13) -> list[dict]:
+def route_grades(segments, dem_root: Path, step_m: float = 120.0) -> list[dict]:
     """路线 [[ [lng,lat], ... ], ...] → 细分小段 [{coords:[[lng,lat],[lng,lat]], grade:%}]。
 
     grade = Δh/Δ平距×100（上升为正）；任一端无高程 → 该小段 grade=None（前端按灰处理）。
@@ -120,8 +149,8 @@ def route_grades(segments, tiles_dir: Path, step_m: float = 120.0, z: int = 13) 
                 t0, t1 = i / n, (i + 1) / n
                 p0 = (lng1 + (lng2 - lng1) * t0, lat1 + (lat2 - lat1) * t0)
                 p1 = (lng1 + (lng2 - lng1) * t1, lat1 + (lat2 - lat1) * t1)
-                e0 = sample(p0[1], p0[0], tiles_dir, z)
-                e1 = sample(p1[1], p1[0], tiles_dir, z)
+                e0 = sample(p0[1], p0[0], dem_root)
+                e1 = sample(p1[1], p1[0], dem_root)
                 d = _haversine_m(p0[1], p0[0], p1[1], p1[0])
                 grade = None
                 if e0 is not None and e1 is not None and d > 0.5:
@@ -161,11 +190,11 @@ def _resample_points(coords: list[list[float]], step_m: float) -> list[tuple[flo
     return out
 
 
-def route_profile(coords: list[list[float]], tiles_dir: Path, step_m: float = 100.0, z: int = 13) -> list[dict]:
+def route_profile(coords: list[list[float]], dem_root: Path, step_m: float = 100.0) -> list[dict]:
     """沿路线（[[lng,lat],...]）等距重采样 ~step_m → 剖面 [{"d_km", "ele"}]（ele=m 或 None）。"""
     out: list[dict] = []
     for la, lng, d in _resample_points(coords, step_m):
-        out.append({"d_km": round(d / 1000.0, 3), "ele": sample_avg(la, lng, tiles_dir, z)})
+        out.append({"d_km": round(d / 1000.0, 3), "ele": sample_avg(la, lng, dem_root)})
     return out
 
 

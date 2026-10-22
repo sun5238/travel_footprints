@@ -16,19 +16,22 @@ import {
   defaultLastCity,
   emptyEditorState,
   editorReducer,
+  filterRoutebooks,
   gridCellsOf,
+  keepCandidateIdx,
   loopCenterBaseVisible,
   loopPlanGate,
-  markerLabel,
-  markerRole,
   modeLabel as rbModeLabel,
+  orderLandmarksAlongRoute,
   parseLastCity,
   pointsToPayload,
+  renderElevSvg,
   shouldRefreshPointName,
   sliceLineByKm,
-  smoothPathD,
   splitCandidatesByCommon,
   starsToHtml,
+  suggestRoutebookName,
+  thumbSvgHtml,
   tilesCovered,
 } from "/logic_routebook.js";
 import { makeBaseStyle, LOCAL_VECTOR_LAYERS } from "/mapstyle.js";
@@ -85,6 +88,8 @@ const ICON_BOARD =
 const ICON_GEAR =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 00.3 1.9l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.9-.3 1.7 1.7 0 00-1 1.5V21a2 2 0 11-4 0v-.1a1.7 1.7 0 00-1-1.6 1.7 1.7 0 00-1.9.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.3-1.9 1.7 1.7 0 00-1.5-1H3a2 2 0 110-4h.1a1.7 1.7 0 001.6-1 1.7 1.7 0 00-.3-1.9l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.9.3h.1a1.7 1.7 0 001-1.5V3a2 2 0 114 0v.1a1.7 1.7 0 001 1.5h.1a1.7 1.7 0 001.9-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.3 1.9v.1a1.7 1.7 0 001.5 1H21a2 2 0 110 4h-.1a1.7 1.7 0 00-1.5 1z"/></svg>';
 const KIND_LABEL = { scene: "景点", shop: "店铺", landmark: "地标" };
+// 路书停靠类型中文（与编辑器里的 stop_type 下拉逐字一致）。
+const RB_STOP_LABELS = { charging: "充电", fuel: "加油", scene: "景点", lodging: "食宿" };
 
 // M2 活动标签静态目录（草案 §6.1，前端打包，非数据库表）；新标签走目录扩充 + 自由输入
 const LABEL_ICONS = {
@@ -895,11 +900,61 @@ createApp({
     // ---------- M4 路书（ADR-0008） ----------
     const rbView = ref("list");
     const rbList = ref([]);
-    const rbName = ref("");
     const rbNewMode = ref("driving"); // 新建路书时的模式（一次性；进编辑器后可再改）
     const rbFilter = ref("");
     const rbBusy = ref(false);
     const rbEditor = ref(emptyEditorState());
+    // 列表内展开预览（手风琴，一次一本）：展开的 id + 该本详情。点行时先用列表行自带的数据
+    // （header 本身带几何/里程/环线）立即出图，再并发拉详情 /routebooks/{id}（补 points/stops）、
+    const rbExpandedId = ref(null);
+    const rbExpandedBook = ref(null);
+    const rbExpandedProfile = ref(null); // /routebooks/{id}/elevation-profile
+    const rbExpandedThumbGeom = ref(false); // 展开的书有没有已存几何（有才出小地图/SVG 缩略图）
+    const rbExpandedThumb = ref("");       // 小地图建不出来时的 SVG 折线兜底（空串 = 走小地图）
+    // 骑行星标会话缓存/在途表：key=`${id}:${updated_epoch}`。首查要在内存建路网图（数秒级），
+    // 故列表加载就对骑行书后台预热；拉到就回填到该行的 stats.quality → 表头星标即时出现
+    // （星标只此一处展示，展开面板不再重复）。带 updated_epoch 使改书后自动失效重查。
+    const rbQualityCache = new Map();      // key → 评分对象（仅成功者入库）
+    const rbQualityPending = new Map();    // key → 进行中的 Promise（防重复发）
+    // 距离过滤（km，空 = 该侧无界）；与模式筛选一起喂 filterRoutebooks。
+    const rbFilterDistMin = ref(null);
+    const rbFilterDistMax = ref(null);
+    // 展开面板里的"途经点"一行（环线=除锚点外全算途经；普通=去掉首尾）。
+    const rbExpandedWaypoints = computed(() => {
+      const book = rbExpandedBook.value;
+      if (!book) return [];
+      const points = book.points || [];
+      const mid = book.loop ? points.slice(1) : points.slice(1, -1);
+      return mid.map((p) => p.name || "未命名");
+    });
+    // 展开面板里的"停靠"一行（route_stop：线上任意位置的打标）。
+    const rbExpandedStops = computed(() => {
+      const book = rbExpandedBook.value;
+      if (!book) return [];
+      return (book.stops || []).map((st) => st.name || RB_STOP_LABELS[st.stop_type] || "停靠");
+    });
+    // 展开面板：路线小地图容器就绪与否（几何 ≥2 点才有得画）。
+    const rbThumbGeomReady = computed(() => {
+      const book = rbExpandedBook.value;
+      const geo = book && book.geometry && book.geometry.geojson;
+      return !!(geo && geo.coordinates && geo.coordinates.length >= 2);
+    });
+    // 展开面板：沿途关键点列表（保存时随 stats 快照落库；缩略图与信息行共用）。
+    // 快照里街道在前、景点在后（按权重/距离排），此处按沿路线累计里程重排 = 起点→终点顺序。
+    const rbExpandedLandmarks = computed(() => {
+      const book = rbExpandedBook.value;
+      const st = (book && book.stats) || {};
+      const kps = Array.isArray(st.landmarks) ? st.landmarks : [];
+      const named = orderLandmarksAlongRoute(
+        ((book && book.geometry && book.geometry.geojson) || {}).coordinates,
+        kps.filter((kp) => kp && kp.name)
+      );
+      return named.slice(0, 5);
+    });
+    // 展开面板：海拔剖面渲染（同编辑器画法；无剖面 → null → 模板隐藏）。
+    const rbExpandedElev = computed(() =>
+      renderElevSvg(rbExpandedProfile.value, { highlightIdx: null })
+    );
     // 环绕中心"露出"会话 latch：查看已保存书时默认隐藏；一旦新建草稿/有改动就置 true，
     // 并保持到离开编辑器（避免"刚保存完自己的环线，面板立刻消失"）。
     const rbCenterRevealed = ref(false);
@@ -912,6 +967,11 @@ createApp({
       const s = rbEditor.value;
       return !!(s && s.loopMode && (rbCenterRevealed.value || s.id == null || s.dirty));
     });
+    // 标点经纬度文本（调试开关开时，逐点显示在各自「地名」输入框正下方）。
+    function fmtCoord(lat, lng) {
+      if (lat == null || lng == null) return "";
+      return `${Number(lat).toFixed(5)}, ${Number(lng).toFixed(5)}`;
+    }
     // 切城市取数状态（PBF 优先/Overpass 降级）：显示"区域数据准备中/就绪（来源）"
     const rbRegionStatus = ref("");
     // 地图内嵌图例：默认隐藏，点"图例"按钮开关
@@ -924,6 +984,10 @@ createApp({
       onlineBase.value = !onlineBase.value;
       if (rbMap) setLocalBase(rbMap, !onlineBase.value);
     }
+    // 调试开关（**仅路书编辑器**，默认开、持久化）：在各「地名」输入框正下方显示该点
+    // 经纬度，用于定位"标点落错位置/规划异常"类问题。默认开 → 仅显式关过（"0"）才关。
+    const debugMarkerCoords = ref(window.localStorage.getItem("tf-debug-marker-coords") !== "0");
+    watch(debugMarkerCoords, (v) => window.localStorage.setItem("tf-debug-marker-coords", v ? "1" : "0"));
     // 地图记忆（**仅编辑器**）：记住上次选中的城市（名 + 中心坐标），重进编辑器即居中该城市；
     // 不恢复上次平移/缩放后的镜头（简化实现）。首次=首都北京。
     const lastCity = ref(parseLastCity(window.localStorage.getItem("tf-last-city")) || defaultLastCity());
@@ -937,7 +1001,11 @@ createApp({
     let rbMarkers = [];
 
     const filteredRbList = computed(() =>
-      rbFilter.value ? rbList.value.filter((b) => b.mode === rbFilter.value) : rbList.value
+      filterRoutebooks(rbList.value, {
+        mode: rbFilter.value,
+        distMin: rbFilterDistMin.value,
+        distMax: rbFilterDistMax.value,
+      })
     );
 
     function rbSet(action) {
@@ -949,88 +1017,15 @@ createApp({
     // 沿途关键点（主要街道段 + 地标景点），随 /planner/profile 一起回来；地图上画成常驻
     // 胶囊卡片。后端已把条数限死在 ≤5，这里再兜一次——宁可少标，不铺满。
     const rbLandmarks = ref([]);
-    // 海拔剖面坐标轴：横轴=累计距离(km 刻度)，纵轴=海拔(m 刻度)。
-    function elevAxes({ W, H, pad, maxX, maxY, minY, sx, sy }) {
-      let out = "";
-      const plotB = H - pad, plotL = pad, plotR = W - pad, plotT = pad;
-      // 横轴距离刻度（5 等分）
-      const nx = 5;
-      let dots = "";
-      for (let i = 0; i <= nx; i++) {
-        const d = (maxX / nx) * i;
-        const x = sx(d);
-        dots += `<line x1="${x}" y1="${plotB}" x2="${x}" y2="${plotB + 4}" stroke="#999" stroke-width="1"/>`;
-        dots += `<text x="${x}" y="${H - 6}" font-size="10" fill="#666" text-anchor="middle">${i === nx ? Math.round(d) : (Math.round(d * 10) / 10)}</text>`;
-      }
-      out += `<line x1="${plotL}" y1="${plotB}" x2="${plotR}" y2="${plotB}" stroke="#888" stroke-width="1"/>`;
-      out += dots;
-      // 纵轴海拔刻度（≤6 等分）
-      const ny = 6;
-      let iy = "";
-      for (let i = 0; i <= ny; i++) {
-        const e = minY + ((maxY - minY) * i) / ny;
-        const y = sy(e);
-        iy += `<line x1="${plotL - 4}" y1="${y}" x2="${plotL}" y2="${y}" stroke="#999" stroke-width="1"/>`;
-        iy += `<text x="${plotL - 7}" y="${y + 3}" font-size="10" fill="#666" text-anchor="end">${Math.round(e)}</text>`;
-      }
-      out += `<line x1="${plotL}" y1="${plotB}" x2="${plotL}" y2="${plotT}" stroke="#888" stroke-width="1"/>`;
-      out += iy;
-      out += `<text x="${plotR + 24}" y="${H - 6}" font-size="10" fill="#666" text-anchor="middle">km</text>`;
-      return out;
-    }
-    // 海拔剖面：平滑曲线（单调三次插值，不过冲）+ 面积填充；爬坡单元标回曲线（淡色带 + 峰顶序号）。
-    const elevSvgHtml = computed(() => {
-      const p = rbElevProfile.value;
-      if (!p || !p.profile) return null;
-      const pts = p.profile.filter((x) => x.ele != null);
-      if (pts.length < 2) {
-        return {
-          svg: "",
-          text: `全程 ${p.total_km ?? "—"} km · 爬升 —（海拔未取得/未开启） · 难度 ${p.difficulty ?? "—"}`,
-        };
-      }
-      const W = 560, H = 190, pad = 26;
-      const maxX = Math.max(...pts.map((x) => x.d_km), 1);
-      const minY = Math.min(...pts.map((x) => x.ele));
-      const maxY = Math.max(...pts.map((x) => x.ele));
-      const spanY = maxY - minY || 1;
-      const sx = (d) => (W - 2 * pad) * (d / maxX) + pad;
-      const sy = (e) => (H - 2 * pad) * (1 - (e - minY) / spanY) + pad;
-      const xy = pts.map((x) => [sx(x.d_km), sy(x.ele)]);
-      const curve = smoothPathD(xy); // 平滑曲线 path d
-      const area = `${curve} L ${xy[xy.length - 1][0].toFixed(1)} ${H - pad} L ${xy[0][0].toFixed(1)} ${H - pad} Z`;
-      // 爬坡单元：距离区间淡色带 + 峰顶带序号圆点（序号与右侧列表一致；点选时加深）
-      const climbs = (p.climbs || []).filter((c) => c.d1_km <= maxX + 1e-6);
-      const hl = rbClimbHlIdx.value; // 读 ref → 点选时本 computed 重算
-      let bands = "";
-      let marks = "";
-      climbs.forEach((c, k) => {
-        const active = hl === k;
-        const x0 = sx(c.d0_km);
-        const x1 = Math.max(x0 + 1, sx(c.d1_km));
-        bands += `<rect x="${x0.toFixed(1)}" y="${pad}" width="${(x1 - x0).toFixed(1)}" height="${(H - 2 * pad).toFixed(1)}" fill="rgba(225,29,72,${active ? 0.18 : 0.06})"/>`;
-        let pk = pts[0];
-        for (const q of pts) if (Math.abs(q.d_km - c.d1_km) < Math.abs(pk.d_km - c.d1_km)) pk = q;
-        const cx = Math.min(W - pad - 8, Math.max(pad + 8, sx(pk.d_km)));
-        const cy = Math.max(pad + 7, sy(pk.ele));
-        marks += `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="7" fill="${active ? "#e11d48" : "#fff"}" stroke="#e11d48" stroke-width="1.5"/><text x="${cx.toFixed(1)}" y="${(cy + 3.2).toFixed(1)}" font-size="9" fill="${active ? "#fff" : "#e11d48"}" text-anchor="middle" font-weight="600">${k + 1}</text>`;
-      });
-      const svg = `<svg viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg" style="max-width:100%">
-        ${bands}
-        <path d="${area}" fill="rgba(99,141,224,0.16)" stroke="none"/>
-        <path d="${curve}" fill="none" stroke="#3b6fd4" stroke-width="2" stroke-linejoin="round"/>
-        ${marks}
-        ${elevAxes({ W, H, pad, maxX, maxY, minY, sx, sy })}
-      </svg>`;
-      const ascent = p.ascent_m != null ? `${p.ascent_m} m` : "—（海拔未取得）";
-      const slopeTxt =
-        p.avg_slope_pct != null
-          ? ` · 平均坡度 ${p.avg_slope_pct} % · 最大 ${p.max_slope_pct} %`
-          : "";
-      return { svg, text: `全程 ${p.total_km} km · 爬升 ${ascent}${slopeTxt} · 难度 ${p.difficulty}` };
-    });
-    // 骑行质量评分（随 /planner/profile 返回的 quality 对象）。
-    const rbQuality = computed(() => (rbElevProfile.value && rbElevProfile.value.quality) || null);
+    // 海拔剖面：平滑曲线 + 爬坡淡色带 + 峰顶序号圆点。渲染本体已抽到 logic_routebook.renderElevSvg
+    // （列表预览共用同一段画法）；这里只是把编辑器全局态（剖面 + 高亮下标）喂进去。
+    const elevSvgHtml = computed(() =>
+      renderElevSvg(rbElevProfile.value, { highlightIdx: rbClimbHlIdx.value })
+    );
+    // 骑行质量评分。两个来源、按到达先后覆盖：
+//   1) 规划响应里每条候选自带的 quality（不带海拔，切换备选零请求秒换）
+//   2) /planner/profile 返回的 quality（带海拔，更准）——后到者优先
+    const rbQuality = ref(null);
     const rbStarsHtml = computed(() => {
       const q = rbQuality.value;
       if (!q || q.stars == null) return "";
@@ -1125,30 +1120,54 @@ createApp({
       return false;
     }
 
-    async function loadRbElevProfile() {
+    async function loadRbElevProfile(opts = {}) {
       // 草稿→提交：海拔基于**本地当前线**走无状态端点（草稿/已存在一致，不落库）。
+      //
+      // 标签归属（沿途关键点）：
+      //   opts.keepLandmarks=true  → 这条线的标签**已经**就位（规划响应自带 / 库内快照）。
+      //     全程不碰 rbLandmarks，也不让服务端白算一份（带 ?landmarks=0）。
+      //   opts.keepLandmarks=false → 没有别处的标签可用（手绘覆盖线、旧数据），
+      //     由本端点兜底算一份：先清后填。
+      // 序号令牌：本函数要先 await warmRbRoute（可能几十秒），期间用户完全可能切到别的
+// 候选/改点。没有这个守卫时，**旧线的剖面与星级会盖到新线上**——比"慢"更糟。
+      const seq = ++rbProfileSeq;
       const s = rbEditor.value;
       const line = s.source === "override" ? s.overrideGeo : s.line;
       rbClimbHlIdx.value = null;
-      rbLandmarks.value = [];           // 先清：换线/清线时旧标注不能滞留在图上
-      syncRbLandmarks();
+      if (!opts.keepLandmarks) {
+        rbLandmarks.value = [];         // 先清：换线/清线时旧标注不能滞留在图上
+        rbQuality.value = null;
+        syncRbLandmarks();
+      }
       if (!line || !line.coordinates || line.coordinates.length < 2) {
         rbElevProfile.value = null;
+        rbQuality.value = null;
+        if (!opts.keepLandmarks) { rbLandmarks.value = []; syncRbLandmarks(); }
         return;
       }
       await warmRbRoute(); // 异步建图（未就绪则等后台建好），避免规划请求内同步阻塞
       try {
-        const resp = await (await api("/planner/profile", {
+        const resp = await (await api(
+          `/planner/profile${opts.keepLandmarks ? "?landmarks=0" : ""}`, {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ line }),
         })).json();
+        if (seq !== rbProfileSeq) return; // 期间换了线 → 这份结果已经过期，整体丢弃
         rbElevProfile.value = resp;
-        rbLandmarks.value = Array.isArray(resp && resp.landmarks) ? resp.landmarks : [];
+        // 星级：剖面端点的更准（带海拔），覆盖候选自带的那份估算值。
+        rbQuality.value = (resp && resp.quality) || rbQuality.value || null;
+        // 只在"本端点负责标签"时才写：否则会拿服务端此刻的（可能为空/不同）结果，
+        // 覆盖掉候选自带的那份 —— 又变回"标签闪一下没了"。
+        if (!opts.keepLandmarks) {
+          rbLandmarks.value = Array.isArray(resp && resp.landmarks) ? resp.landmarks : [];
+        }
       } catch (_e) {
+        if (seq !== rbProfileSeq) return;
         rbElevProfile.value = null;
-        rbLandmarks.value = [];
+        if (!opts.keepLandmarks) { rbLandmarks.value = []; rbQuality.value = null; }
       }
+      if (seq !== rbProfileSeq) return;
       syncRbLandmarks();
       drawRbClimbHighlight(false); // 剖面/线变更后清掉旧高亮（rbClimbHlIdx 已置 null）
     }
@@ -1186,6 +1205,11 @@ createApp({
 
     async function loadRbList() {
       rbList.value = await (await api("/routebooks")).json();
+      // 后台预热骑行书星标（不阻塞列表）：已落库快照的（stats.quality）不用再热，
+      // 只补老书/保存时没算出星级的；拉到即回填表头。
+      for (const b of rbList.value) {
+        if (b.mode === "cycling" && !(b.stats && b.stats.quality)) fetchRbQuality(b);
+      }
     }
 
     // 无状态规划/备选的公共请求体（草稿与已存在统一走 stateless 端点，不落库）。
@@ -1208,9 +1232,8 @@ createApp({
 
     async function createRb() {
       // 草稿 → 提交：新建 = 本地草稿（不进库），编辑完点"保存"才 POST。
-      if (!rbName.value.trim()) return;
-      rbSet({ type: "draftNew", name: rbName.value.trim(), mode: rbNewMode.value });
-      rbName.value = "";
+      // 名字固定从空开始：nameManual=false → 随点选起终点自动命名（suggestRoutebookName）。
+      rbSet({ type: "draftNew", name: "", mode: rbNewMode.value });
       rbAutoFitted = false; // 新书首次自动出候选时框一次视角
       rbView.value = "editor";
       await nextTick();
@@ -1252,7 +1275,10 @@ createApp({
         if (rbEditor.value.cityId == null) {
           rbSelectCity(null, { auto: true }); // auto：注入默认城市池不算用户改动（不置 dirty）
         }
-        loadRbElevProfile();
+        // 库内沿途关键点快照优先上屏（保存时随 stats 落库）；剖面端点回来再覆盖权威版
+        const snapKps = (book.stats && book.stats.landmarks) || [];
+        if (snapKps.length) applyCandidateStats({ landmarks: snapKps });
+        loadRbElevProfile({ keepLandmarks: snapKps.length > 0 });
       } catch (e) {
         toast(String(e.message || e));
       } finally {
@@ -1292,6 +1318,7 @@ createApp({
         if (!rbLeaveGuard()) return;
         _leaveEditorToList();
       }
+      if (v !== "routebooks") destroyRbThumbMap(); // 离开路书页即拆小地图（WebGL 上下文不滞留）
       view.value = v;
       if (v === "settings") loadPbfs(); // 进设置页拉本地 PBF 清单
     }
@@ -1302,7 +1329,8 @@ createApp({
       rbBusy.value = true;
       try {
         const base = {
-          name: s.name,
+          // 兜底名：本体名 > 自动命名 > "未命名路书"（防止空名落库成列表空白行）
+          name: s.name.trim() || suggestRoutebookName(s) || "未命名路书",
           mode: s.mode,
           points: pointsToPayload(s.points),
           stops: s.stops.map((st) => ({
@@ -1340,7 +1368,7 @@ createApp({
             method: "POST",
             headers: { "content-type": "application/json" },
             body: JSON.stringify({
-              name: s.name, mode: s.mode,
+              name: base.name, mode: s.mode,
               points: base.points, stops: base.stops,
               loop: base.loop, loop_center: base.loop_center,
             }),
@@ -1364,7 +1392,10 @@ createApp({
         rbSet({ type: "saved" }); // 清 dirty
         await loadRbList();
         syncRbMap({ fitViewport: true });
-        loadRbElevProfile();
+        // 保存后库内 stats 快照已含沿途关键点；标签保持在线不闪断，剖面后台刷新
+        const freshKps = (book.stats && book.stats.landmarks) || [];
+        if (freshKps.length) applyCandidateStats({ landmarks: freshKps });
+        loadRbElevProfile({ keepLandmarks: freshKps.length > 0 });
         toast("已保存");
       } catch (e) {
         rbSet({ type: "setError", error: String(e.message || e) });
@@ -1384,10 +1415,38 @@ createApp({
     let rbAutoTimer = null;
     let rbAutoSeq = 0;
     let rbAutoFitted = false; // 每本书首次出候选时框一次视角，之后不抢视角
+    // 剖面/星级请求的序号令牌：丢弃"已经换了线才回来"的旧响应（见 loadRbElevProfile）。
+    let rbProfileSeq = 0;
+    // 在途规划计数：rbBusy 由"还有几个规划在跑"决定，而不是"我的 seq 是否仍是最新"。
+    // 后者有个漏洞——请求 A 被 B 顶掉时 A 不清（对，交给 B），但要是 B 自己也没跑到
+    // finally（早退/异常路径），就再没人清了，界面卡在"规划中"且保存按钮一直置灰。
+    // 计数只认"谁真的在跑、谁真的跑完了"，最后一个退出的一定会清。
+    let rbPlanInflight = 0;
 
     function scheduleAutoPlan() {
       if (rbAutoTimer) clearTimeout(rbAutoTimer);
       rbAutoTimer = setTimeout(autoPlanRb, 400);
+    }
+
+    // 规划输入指纹：当前候选集合是"哪一份输入"算出来的（失败重试时判据——同输入的失败
+    // 不该把还能用的候选清掉：400/超时多发生在建图慢/网络抖动，旧候选对同一输入仍然有效）。
+    let rbCandPlanKey = "";
+    const rbPlanKeyOf = (s) => JSON.stringify({
+      pts: (s.points || []).filter((p) => p.lat != null && p.lng != null).map((p) => [p.lat, p.lng]),
+      mode: s.mode,
+      ms: s.manualSegments || {},
+      loop: !!s.loopMode,
+      center: s.loopCenter ? [s.loopCenter.lat, s.loopCenter.lng] : null,
+      src: s.source,
+    });
+
+    // 候选自带「沿途关键点 + 骑行星级」→ 切换/重算选中即零请求换标注与星级
+    // （不必等剖面端点转一圈：那一圈还要先建图、算海拔、算评分）。
+    function applyCandidateStats(cand) {
+      rbLandmarks.value = Array.isArray(cand && cand.landmarks) ? cand.landmarks : [];
+      // 候选的星级不带海拔，是即时估算；剖面端点回来会用带海拔的精确值覆盖（后到者优先）。
+      rbQuality.value = (cand && cand.quality) || null;
+      syncRbLandmarks();
     }
 
     // 生成/刷新备选（无状态端点，不落库）。loop 模式走 /planner/loop，其余走 /planner/alternatives。
@@ -1423,6 +1482,8 @@ createApp({
       }
 
       const seq = ++rbAutoSeq;
+      const tryKey = rbPlanKeyOf(s); // 本次规划输入的指纹（失败时判"旧候选是否仍有效"）
+      rbPlanInflight += 1;
       rbBusy.value = true;
       try {
         let data;
@@ -1456,10 +1517,12 @@ createApp({
           })).json();
         }
         if (seq !== rbAutoSeq) return; // 过期响应丢弃
-        const cands = (data.candidates || []).map((c) => ({
-          line: c.line,
-          distanceKm: c.distance_km,
-          timeMin: c.time_min,
+        const cands = (data.candidates || []).map((cand) => ({
+          line: cand.line,
+          distanceKm: cand.distance_km,
+          timeMin: cand.time_min,
+          landmarks: cand.landmarks, // 沿途关键点随候选返回：切换零请求秒换标注
+          quality: cand.quality,     // 骑行星级也随候选返回（不带海拔的估算，剖面回来再校准）
         }));
         if (!cands.length) {
           clearCands();
@@ -1476,18 +1539,30 @@ createApp({
           return;
         }
         rbSet({ type: "setError", error: "" });
+        // 用户在**这次请求在途期间**手选过候选吗？冷启动建图动辄十几到几十秒，这段
+        // "规划中"里用户完全可能去点别的备选；结果一落地就把他顶回 #0，看起来就是
+        // "切换没成功"（且和缩放相关——缩放正是等待期里最自然的操作）。
+        // 先记下此刻的选择，setRouteCandidates 会把它清成 null。
+        const keepSel = rbEditor.value.selectedCandidateIdx;
         rbSet({ type: "setRouteCandidates", candidates: cands });
-        rbSet({ type: "selectRouteCandidate", idx: 0, auto: true }); // 默认选首条（自动，不置 dirty）
+        rbCandPlanKey = tryKey; // 候选的"出生输入"——此后同输入的失败不再清它们
+        // 手选过且索引仍有效 → 沿用；否则（首次规划/候选变少）才回默认首条。
+        const pickIdx = keepCandidateIdx(keepSel, cands.length);
+        rbSet({ type: "selectRouteCandidate", idx: pickIdx, auto: true }); // 不置 dirty
+        applyCandidateStats(cands[pickIdx]); // 标签随规划结果即时上屏（不等剖面端点）
         syncRbMap({ fitViewport: !rbAutoFitted });
         rbAutoFitted = true;
-        loadRbElevProfile();
+        loadRbElevProfile({ keepLandmarks: true }); // 剖面/评分后台补；标签已就位不清
       } catch (e) {
         if (seq === rbAutoSeq) {
           rbSet({ type: "setError", error: String(e.message || e) });
-          clearCands();
+          // 只有"输入变了"才清旧候选；同输入的失败（建图慢/网络抖动）保留，
+          // 否则会出现"缩放/点击等操作碰上慢请求 → 绿线突然没了"的观感。
+          if (tryKey !== rbCandPlanKey) clearCands();
         }
       } finally {
-        if (seq === rbAutoSeq) rbBusy.value = false;
+        rbPlanInflight -= 1;
+        if (rbPlanInflight <= 0) { rbPlanInflight = 0; rbBusy.value = false; }
       }
     }
 
@@ -1501,9 +1576,10 @@ createApp({
       const s = rbEditor.value;
       if (!s.routeCandidates || !s.routeCandidates[idx]) return;
       rbSet({ type: "selectRouteCandidate", idx });
+      applyCandidateStats(s.routeCandidates[idx]); // 切换即换标签（零请求）
       rbSelSegKey.value = null;
       syncRbMap({ fitViewport: false });
-      loadRbElevProfile();
+      loadRbElevProfile({ keepLandmarks: true });
     }
 
     // 最近一次地图加点 id（浮动撤销条用）。撤掉该点。
@@ -2282,6 +2358,18 @@ createApp({
         if (rbMoveTimer) clearTimeout(rbMoveTimer);
         rbMoveTimer = setTimeout(() => { ensureRbTilesForViewport(); }, 450);
       });
+      // 自愈重画：style 重建 / WebGL 上下文恢复会把运行时加的 rb-* 层整套丢掉
+      // （现象就是"缩放/操作后路线/备选线凭空消失"，而编辑器状态其实完好）。
+      // styledata 上便宜探一下：要画的线在状态里、源却不在图上 → 整套补画（幂等）。
+      rbMap.on("styledata", () => {
+        const st = rbEditor.value;
+        if (!st) return;
+        const wantLine = !!(st.source === "override" ? st.overrideGeo : st.line);
+        const wantCands = (st.routeCandidates || []).length > 0 && st.source !== "override";
+        const lost = (wantLine && !rbMap.getSource("rb-line")) ||
+          (wantCands && !rbMap.getSource("rb-candidates"));
+        if (lost) doSyncRbMapPayload({ fitViewport: false });
+      });
       loadCoverage().then(() => ensureRbTilesForViewport()); // 进编辑器先拉覆盖 + 检一次当前视口
       // 建图成功后立即同步一次路径线/标记——若本次调用源自 rAF 延迟路径，
       // syncRbMap 之前因 rbMap=null 提前返回了，这里补上，确保线不丢。
@@ -2338,20 +2426,6 @@ createApp({
         out.push({ key, kind, coords: seg });
       }
       return out;
-    }
-
-    // 点位浮标：圆点（收事件，拖拽命中）+ 圆角标签（不吃事件，免得挡住地图点击/拖拽）。
-    // 用 DOM 元素而非 symbol 层——浮标要跟着可拖的点走，且要能整组随重建一起销毁。
-    function makeRbMarkerEl(role, text, variant) {
-      const el = document.createElement("div");
-      el.className = `rb-marker rb-marker--${variant}`;
-      const dot = document.createElement("span");
-      dot.className = "rb-marker-dot";
-      const lab = document.createElement("span");
-      lab.className = "rb-marker-label";
-      lab.textContent = text || role;
-      el.append(dot, lab);
-      return el;
     }
 
     // 沿途关键点的常驻胶囊卡片（圆点 + 细引线 + 药丸），街道冷色 / 景点暖色。
@@ -2552,18 +2626,14 @@ createApp({
       }
       for (const m of rbMarkers) m.m.remove();
       rbMarkers = [];
-      const total = s.points.length;
-      for (let i = 0; i < total; i++) {
-        const p = s.points[i];
+      for (const p of s.points) {
         if (!p.hasCoords) continue;
         // 仅当对应输入框被选中（active）时该标点才可拖，防误触（需求）。
         const active = rbActivePointId.value === p.id;
-        // 角色文案（起点/途经N/终点/环形起点）与面板模板逐字对齐，见 logic_routebook.markerRole。
+        // MapLibre 默认水滴图钉（角色文案只在左侧面板，不铺到地图上）。
         const marker = new maplibregl.Marker({
-          element: makeRbMarkerEl(markerRole(i, total, s.loopMode), markerLabel(p, i, total, s.loopMode),
-                                  s.source === "override" ? "override" : "route"),
           draggable: active,
-          anchor: "center",
+          color: s.source === "override" ? "#0d9488" : "#2563eb",
         })
           .setLngLat([p.lng, p.lat])
           .addTo(rbMap);
@@ -2580,10 +2650,7 @@ createApp({
       // 同一条件，否则查看已保存路书时会冒出一个"环绕中心"。
       const lc = s.loopCenter;
       if (s.loopMode && (rbCenterRevealed.value || s.id == null || s.dirty) && lc && lc.hasCoords) {
-        const cm = new maplibregl.Marker({
-          element: makeRbMarkerEl("环绕中心", "环绕中心", "loop-center"),
-          anchor: "center",
-        })
+        const cm = new maplibregl.Marker({ color: "#f97316" })
           .setLngLat([lc.lng, lc.lat])
           .addTo(rbMap);
         rbMarkers.push({ id: "loop-center", m: cm });
@@ -2656,8 +2723,201 @@ createApp({
     async function removeRb(book) {
       if (!window.confirm(`删除路书「${book.name}」？`)) return;
       await api(`/routebooks/${book.id}`, { method: "DELETE" });
+      if (rbExpandedId.value === book.id) collapseRbPreview();
       await loadRbList();
     }
+
+    // ---- 展开行的路线小地图：真·底图背景（与编辑器同一套本地矢量样式）----
+// 一次只挂一个（展开谁挂谁，切走/折叠即拆，不积攒 WebGL 上下文）；interactive=false
+// 不抢滚轮/手势，纯静态示意。实例建不起来（无 WebGL 等）→ 退化 SVG 折线兜底。
+let rbThumbMap = null;
+function destroyRbThumbMap() {
+  if (rbThumbMap) {
+    try { rbThumbMap.remove(); } catch (_e) { /* 已随 DOM 拆除等 */ }
+    rbThumbMap = null;
+  }
+}
+function mountRbThumbMap(book) {
+  const geo = book && book.geometry && book.geometry.geojson;
+  if (!geo || !geo.coordinates || geo.coordinates.length < 2) return;
+  const el = document.getElementById("rb-thumb-map");
+  if (!el) return; // 已折叠/切走，容器不在了
+  try {
+    rbThumbMap = new maplibregl.Map({
+      container: el,
+      style: makeBaseStyle("rb-thumb-bg"),
+      interactive: false,
+      attributionControl: false,
+    });
+  } catch (_e) {
+    rbExpandedThumb.value = thumbSvgHtml(geo.coordinates, { width: 320, height: 220, closed: !!book.loop });
+    return;
+  }
+  const coords = geo.coordinates;
+  // 初始化的 load 事件必在 style 就绪后触发 → 里面 addSource/addLayer 不会静默丢
+  rbThumbMap.once("load", () => {
+    if (!rbThumbMap) return; // 等待期间被拆了
+    rbThumbMap.addSource("rb-thumb-line", {
+      type: "geojson",
+      data: { type: "Feature", geometry: { type: "LineString", coordinates: coords }, properties: {} },
+    });
+    rbThumbMap.addLayer({ id: "rb-thumb-line-casing", type: "line", source: "rb-thumb-line",
+      paint: { "line-color": "#ffffff", "line-width": 7, "line-opacity": 0.9 } });
+    rbThumbMap.addLayer({ id: "rb-thumb-line-main", type: "line", source: "rb-thumb-line",
+      paint: { "line-color": "#2563eb", "line-width": 4 } });
+    const first = coords[0];
+    const ends = [{ type: "Feature", geometry: { type: "Point", coordinates: first }, properties: { k: "start" } }];
+    if (!book.loop) {
+      ends.push({ type: "Feature", geometry: { type: "Point", coordinates: coords[coords.length - 1] }, properties: { k: "end" } });
+    }
+    rbThumbMap.addSource("rb-thumb-ends", { type: "geojson", data: { type: "FeatureCollection", features: ends } });
+    rbThumbMap.addLayer({ id: "rb-thumb-ends-layer", type: "circle", source: "rb-thumb-ends", paint: {
+      "circle-color": ["match", ["get", "k"], "start", "#16a34a", "#dc2626"],
+      "circle-radius": 5, "circle-stroke-color": "#ffffff", "circle-stroke-width": 1.5,
+    } });
+    // 沿途关键点（库内 stats 快照）：景点橙点 / 街道蓝点 + 底图同款名字标注
+    const kps = (book.stats && Array.isArray(book.stats.landmarks) ? book.stats.landmarks : [])
+      .filter((kp) => kp && kp.name && kp.lat != null && kp.lng != null).slice(0, 5);
+    if (kps.length) {
+      const kpFeatures = kps.map((kp) => ({
+        type: "Feature",
+        geometry: { type: "Point", coordinates: [kp.lng, kp.lat] },
+        properties: { name: kp.name, hot: kp.kind === "spot" ? 1 : 0 },
+      }));
+      rbThumbMap.addSource("rb-thumb-kp", { type: "geojson", data: { type: "FeatureCollection", features: kpFeatures } });
+      rbThumbMap.addLayer({ id: "rb-thumb-kp-dot", type: "circle", source: "rb-thumb-kp", paint: {
+        "circle-color": ["match", ["get", "hot"], 1, "#f59e0b", "#2563eb"],
+        "circle-radius": 3.5, "circle-stroke-color": "#ffffff", "circle-stroke-width": 1.2,
+      } });
+      rbThumbMap.addLayer({ id: "rb-thumb-kp-label", type: "symbol", source: "rb-thumb-kp", layout: {
+        "text-field": ["get", "name"], "text-font": ["Hiragino Sans GB W3"], "text-size": 10,
+        "text-offset": [0, -1.1], "text-anchor": "bottom", "text-allow-overlap": false,
+      }, paint: { "text-color": "#374151", "text-halo-color": "rgba(255,255,255,.9)", "text-halo-width": 1 } });
+    }
+    const bounds = new maplibregl.LngLatBounds();
+    for (const c of coords) { try { bounds.extend(c); } catch (_e) { /* 坏点跳过 */ } }
+    try { rbThumbMap.fitBounds(bounds, { padding: 24, maxZoom: 15, duration: 0 }); } catch (_e) {}
+  });
+}
+
+    function collapseRbPreview() {
+      rbExpandedId.value = null;
+      rbExpandedBook.value = null;
+      rbExpandedProfile.value = null;
+      rbExpandedThumbGeom.value = false;
+      rbExpandedThumb.value = "";
+      destroyRbThumbMap();
+    }
+
+    // 展开序号令牌：快速点不同行时，慢的旧响应落地即作废（同 autoPlanRb 的 rbAutoSeq 手法）。
+    let rbExpandSeq = 0;
+    // 骑行星标：会话缓存命中即回填；在途的不重复发。拉到（或缓存里有）就写回该列表行的
+    // stats.quality → 表头星标即时出现（星标只在表头展示）。失败不入缓存 → 下次还能重试。
+    function fetchRbQuality(book) {
+      const key = `${book.id}:${book.updated_epoch}`;
+      const apply = (q) => {
+        if (!q || q.stars == null) return; // 评分不可用/错误体 → 不缓存、不回填
+        rbQualityCache.set(key, q);
+        book.stats = { ...(book.stats || {}), quality: q };
+      };
+      if (rbQualityCache.has(key)) {
+        apply(rbQualityCache.get(key));
+        return;
+      }
+      if (rbQualityPending.has(key)) return; // 进行中：等它回来自然会回填
+      const p = api(`/routebooks/${book.id}/quality`)
+        .then((r) => r.json())
+        .then((q) => apply(q))
+        .catch(() => {})
+        .finally(() => rbQualityPending.delete(key));
+      rbQualityPending.set(key, p);
+    }
+    // 列表行点击：再点同一行 → 折叠；点新书 → 立即用列表行数据出骨架（小地图/信息行），
+    // 再并发拉 详情 / 海拔剖面 / (骑行)星级，各自降级不互相拖累。
+    async function toggleRbPreview(book) {
+      if (rbExpandedId.value === book.id) {
+        collapseRbPreview();
+        return;
+      }
+      rbExpandSeq += 1;
+      const seq = rbExpandSeq;
+      rbExpandedId.value = book.id;
+      rbExpandedBook.value = book; // header 自带几何/里程/环线 → 小地图与基础行立即出
+      rbExpandedProfile.value = null;
+      rbExpandedThumb.value = "";
+      rbExpandedThumbGeom.value = rbThumbGeomReady.value;
+      destroyRbThumbMap(); // 上一本的小地图先拆，腾出 WebGL 上下文
+      if (rbExpandedThumbGeom.value) {
+        await nextTick();               // 等 v-if 把 #rb-thumb-map 挂进 DOM
+        if (seq === rbExpandSeq) mountRbThumbMap(book); // 期间又切走了就不挂
+      }
+      const keep = (fn) => (v) => { if (seq === rbExpandSeq) fn(v); };
+      const bookId = book.id;
+      // 详情（补 points/stops）
+      api(`/routebooks/${bookId}`)
+        .then((r) => r.json()).then(keep((d) => { rbExpandedBook.value = d; }))
+        .catch(keep(() => {})); // 列表行数据已在，详情失败只是少几行文字，不折叠不报错
+      // 海拔剖面：优先吃库里快照（保存/重算时算过就落库了，零请求秒出）；
+      // 没快照（老书、或保存时无本地 DEM）才现场拉端点重算。
+      if (book.stats && book.stats.elevation) {
+        rbExpandedProfile.value = book.stats.elevation;
+      } else {
+        api(`/routebooks/${bookId}/elevation-profile`)
+          .then((r) => r.json()).then(keep((p) => { rbExpandedProfile.value = p; }))
+          .catch(keep(() => { rbExpandedProfile.value = false; })); // 400/失败 → "暂无海拔数据"
+      }
+      // 星级：表头已展示快照里的星标；缺了（老书/保存时没算出）才后台补一次，回来后回填表头
+      if (book.mode === "cycling" && !(book.stats && book.stats.quality)) {
+        fetchRbQuality(book);
+      }
+    }
+
+    // 基于已有路书复制一本新的（几何/里程/环线/选路微调原样带过），随后展开新书供改名。
+    async function duplicateRb(book) {
+      rbBusy.value = true;
+      try {
+        const created = await (await api(`/routebooks/${book.id}/duplicate`, { method: "POST" })).json();
+        await loadRbList();
+        await toggleRbPreview(created);
+        toast(`已复制为「${created.name}」`);
+      } catch (e) {
+        toast(String(e.message || e));
+      } finally {
+        rbBusy.value = false;
+      }
+    }
+
+    // epoch 秒 → 本地「YYYY-MM-DD HH:MM」（列表预览用）。
+    function fmtEpochMin(sec) {
+      if (!sec) return "—";
+      const d = new Date(Number(sec) * 1000);
+      const p = (n) => String(n).padStart(2, "0");
+      return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+    }
+
+    // 自动取名：force=true（编辑器「自动取名」按钮）先清空解除人工态再生成；
+    // force=false 只在非人工态补名（reducer 的 autoName 分支会再挡一次）。
+    function rbAutoName(force) {
+      if (force) rbSet({ type: "setName", name: "" }); // 清空即 nameManual=false
+      const s = rbEditor.value;
+      const name = suggestRoutebookName(s);
+      // ⚠ no-op 必须直接返回，不能派发：autoName 派发会换新 state 对象 → 命名种子
+      // watch 重跑 → 再派发…… 名字没变也这样派发就是死循环（曾把编辑器页冻死）。
+      if (!name || name === s.name) return;
+      rbSet({ type: "autoName", name });
+    }
+    // 命名种子（模式 + 环线 + 各点名）变化 → 非人工态时重算默认名（用户输入过则不动）。
+    // 源必须归约成**原始值字符串**：返回数组每次都是新引用，任何 state 替换都会当成
+    // "变了"再触发一次 → 与 autoName 派发互喂成死循环。
+    watch(
+      () => [
+        rbEditor.value.nameManual,
+        rbEditor.value.mode,
+        rbEditor.value.loopMode,
+        (rbEditor.value.points || []).map((p) => (p && p.name || "").trim()).join("|"),
+      ].join(" "),
+      () => rbAutoName(false)
+    );
 
     async function downloadRes(rel, filename) {
       const res = await api(rel);
@@ -2669,40 +2929,15 @@ createApp({
       setTimeout(() => URL.revokeObjectURL(a.href), 4000);
     }
 
-    async function exportRbGpx() {
-      await downloadRes(`/routebooks/${rbEditor.value.id}/export.gpx`, "routebook.gpx");
-      toast("已导出 GPX");
-    }
-
-    async function exportRbZip() {
-      await downloadRes(`/routebooks/${rbEditor.value.id}/export`, `routebook-${rbEditor.value.id}.zip`);
-      toast("已导出路书 zip");
-    }
-
-    async function importRb(e) {
-      const file = e.target.files && e.target.files[0];
-      if (!file) return;
-      const form = new FormData();
-      form.append("file", file);
-      try {
-        await api("/routebooks/import", { method: "POST", body: form });
-        await loadRbList();
-        toast("已导入路书（新建一本，同名不覆盖）");
-      } catch (err) {
-        toast(String(err.message || err));
-      } finally {
-        e.target.value = "";
-      }
-    }
-
-    async function loadRbNav() {
-      const s = rbEditor.value;
-      if (!s.id) {
-        toast("请先保存路书后再生成导航交接");
+    // 导出 GPX（编辑器底栏与列表预览面板共用）：文件名优先用路书名，非法字符换成下划线。
+    async function exportRbGpx(book) {
+      if (!book || book.id == null) {
+        toast("请先保存路书后再导出 GPX");
         return;
       }
-      rbSet({ type: "setNav", nav: await (await api(`/routebooks/${s.id}/nav`)).json() });
-      toast("已生成导航交接");
+      const name = (book.name || "").replace(/[\\/:*?"<>|]/g, "_").trim();
+      await downloadRes(`/routebooks/${book.id}/export.gpx`, `${name || "routebook"}.gpx`);
+      toast("已导出 GPX");
     }
 
     function rbSetStopType(p, e) {
@@ -2718,11 +2953,6 @@ createApp({
     function removeRbPoint(p) {
       rbSet({ type: "removePoint", id: p.id });
       patchRbPoints();
-    }
-
-    function openRbNav(href) {
-      if (!window.confirm("此操作会打开外部导航应用（在线动作），确认继续？")) return;
-      window.open(href, "_blank", "noreferrer");
     }
 
     function setRbManualMileage(e) {
@@ -2758,8 +2988,12 @@ createApp({
       () => {
         if (rbView.value === "editor") {
           syncRbMap({ fitViewport: false });
-          // 海拔/坡度剖面随路径同步刷新（加点/拖点/改名/手绘段变化都会触发）
-          loadRbElevProfile();
+          // 海拔/坡度剖面随路径同步刷新（加点/拖点/改名/手绘段变化都会触发）。
+          // keepLandmarks：本 watcher 在"选中候选换线"时也会触发，而那一刻标签**已经**由
+          // 候选自带（见 autoPlanRb）。不带这个标志会立刻把刚上屏的标签清空，一直空到
+          // /planner/profile（还要先等建图/评分）回来——就是"规划完标签要等一会"的元凶。
+          // 真正的陈旧场景由输入 watcher 负责清（见下方 scheduleAutoPlan 那个）。
+          loadRbElevProfile({ keepLandmarks: true });
         }
       }
     );
@@ -2781,7 +3015,12 @@ createApp({
           src: rbEditor.value.source,
         }),
       () => {
-        if (rbView.value === "editor") scheduleAutoPlan();
+        if (rbView.value !== "editor") return;
+        // 规划输入变了 → 现有标签对应的还是上一条线的走向，先撤掉（诚实：宁可空着），
+        // 紧接着的 replan 会带着**新候选自带的**标签一起回来，两者同屏出现。
+        rbLandmarks.value = [];
+        syncRbLandmarks();
+        scheduleAutoPlan();
       }
     );
 
@@ -2866,14 +3105,26 @@ createApp({
       // M4 路书
       rbView,
       rbList,
-      rbName,
       rbNewMode,
       rbFilter,
       rbBusy,
       rbEditor,
+      rbExpandedId,
+      rbExpandedBook,
+      rbExpandedProfile,
+      rbExpandedThumbGeom,
+      rbExpandedThumb,
+      rbExpandedElev,
+      rbExpandedWaypoints,
+      rbExpandedStops,
+      rbExpandedLandmarks,
+      rbFilterDistMin,
+      rbFilterDistMax,
       rbShowLoopCenter,
       rbRegionStatus,
       rbShowLegend,
+      fmtCoord,
+      debugMarkerCoords,
       onlineBase,
       toggleOnlineBase,
       pbfItems,
@@ -2887,6 +3138,7 @@ createApp({
       fmtBytes,
       filteredRbList,
       rbModeLabel,
+      starsToHtml,
       createRb,
       openRb,
       backToRbList,
@@ -2895,11 +3147,12 @@ createApp({
       autoPlanRb,
       selectRbCandidate,
       fmtDuration,
+      fmtEpochMin,
+      rbAutoName,
       removeRb,
+      toggleRbPreview,
+      duplicateRb,
       exportRbGpx,
-      exportRbZip,
-      importRb,
-      loadRbNav,
       rbSet,
       rbSetStopType,
       rbRenamePoint,
@@ -2907,7 +3160,6 @@ createApp({
       setRbManualMileage,
       applyOverrideRb,
       clearOverrideRb,
-      openRbNav,
       rbLastAddedId,
       undoRbLastAdd,
       addRbWaypoint,
@@ -3166,6 +3418,12 @@ createApp({
             <span>在线底图（OSM 栅格）<span class="muted" style="font-size:11px;display:block">默认关；仅影响路书编辑器（首页看板固定用在线栅格）</span></span>
           </label>
         </div>
+        <div class="field">
+          <label style="display:flex;align-items:center;gap:8px">
+            <input type="checkbox" :checked="debugMarkerCoords" @change="debugMarkerCoords = $event.target.checked" />
+            <span>调试：显示标点经纬度<span class="muted" style="font-size:11px;display:block">默认开；路书编辑器里在每个「地名」输入框下方显示该标点的经纬坐标，用于定位问题</span></span>
+          </label>
+        </div>
       </div>
       <div class="panel">
         <h2>数据</h2>
@@ -3221,42 +3479,90 @@ createApp({
     </div>
 
     <div v-else class="routebooks">
-      <div v-if="rbView==='list'" class="panel" style="padding:14px;width:min(640px,100%)">
-        <h2>路书 <span class="muted">({{ filteredRbList.length }})</span></h2>
-        <div class="field">
-          <label>新路书</label>
-          <input v-model="rbName" placeholder="给路书起个名" @keyup.enter="createRb" />
+      <!-- 左右两列：左 = 新建 + 筛选（窄栏）；右 = 路书列表（点行在下发展开详情，再点折叠） -->
+      <div v-if="rbView==='list'" class="rb-split">
+        <div class="panel rb-create-col" style="padding:14px">
+          <h2>新建路书</h2>
+          <div class="field">
+            <label>模式</label>
+            <select v-model="rbNewMode">
+              <option value="driving">自驾</option>
+              <option value="cycling">骑行</option>
+              <option value="walking">徒步</option>
+            </select>
+          </div>
+          <button class="primary" :disabled="rbBusy" style="width:100%;margin-top:8px" @click="createRb">新建路书</button>
+          <div class="muted" style="font-size:11px;margin-top:6px">名字自动按起终点生成，可随时在编辑器改；模式建后锁定</div>
+          <h2 style="margin-top:16px">筛选</h2>
+          <div class="field">
+            <label>按模式</label>
+            <select v-model="rbFilter">
+              <option value="">全部</option>
+              <option value="driving">自驾</option>
+              <option value="cycling">骑行</option>
+              <option value="walking">徒步</option>
+            </select>
+          </div>
+          <div class="field" style="margin-top:6px">
+            <label>距离（km，留空不限）</label>
+            <div style="display:flex;gap:6px;align-items:center">
+              <input v-model="rbFilterDistMin" type="number" min="0" step="1" placeholder="最小" style="width:50%" />
+              <span class="muted">~</span>
+              <input v-model="rbFilterDistMax" type="number" min="0" step="1" placeholder="最大" style="width:50%" />
+            </div>
+          </div>
         </div>
-        <div class="field" style="margin-top:6px">
-          <label>新建时的模式</label>
-          <select v-model="rbNewMode">
-            <option value="driving">自驾</option>
-            <option value="cycling">骑行</option>
-            <option value="walking">徒步</option>
-          </select>
-          <span class="muted" style="font-size:11px;display:block">模式在新建时确定并锁定，之后不可修改</span>
-        </div>
-        <button class="primary" :disabled="rbBusy" style="width:100%" @click="createRb">新建路书</button>
-        <div class="field" style="margin-top:10px">
-          <label>按模式筛选</label>
-          <select v-model="rbFilter">
-            <option value="">全部</option>
-            <option value="driving">自驾</option>
-            <option value="cycling">骑行</option>
-            <option value="walking">徒步</option>
-          </select>
-        </div>
-        <div class="field">
-          <label><span v-html="ICON_UPLOAD"></span> 导入路书 zip</label>
-          <input type="file" accept=".zip" @change="importRb" />
-        </div>
-        <div v-if="!filteredRbList.length" class="empty">暂无路书</div>
-        <div v-for="b in filteredRbList" :key="b.id" class="place-row">
-          <div class="place-head">
-            <strong style="cursor:pointer" @click="openRb(b.id)">{{ b.name }}</strong>
-            <span class="muted">{{ rbModeLabel(b.mode) }}<template v-if="b.duration_min != null"> · 约{{ fmtDuration(b.duration_min) }}</template></span>
-            <span class="muted">{{ b.mileage_km ?? '—' }} km</span>
-            <button class="icon" style="margin-left:auto" title="删除路书" @click.stop="removeRb(b)" v-html="ICON_TRASH"></button>
+        <div class="panel rb-list-col" style="padding:14px">
+          <h2>路书 <span class="muted">({{ filteredRbList.length }})</span></h2>
+          <div v-if="!filteredRbList.length" class="empty">暂无路书</div>
+          <!-- 点击行 → 在下发展开详情；再点同一行折叠（手风琴，一次一本） -->
+          <div v-for="b in filteredRbList" :key="b.id" class="place-row rb-list-item">
+            <div class="place-head rb-list-head" @click="toggleRbPreview(b)">
+              <span class="rb-caret">{{ rbExpandedId === b.id ? '▾' : '▸' }}</span>
+              <strong>{{ b.name }}</strong>
+              <span class="muted">{{ rbModeLabel(b.mode) }}<template v-if="b.loop"> · 环线</template><template v-if="b.duration_min != null"> · 约{{ fmtDuration(b.duration_min) }}</template></span>
+              <span class="muted">{{ b.mileage_km ?? '—' }} km</span>
+              <span v-if="b.stats && b.stats.elevation && b.stats.elevation.difficulty" class="muted">{{ b.stats.elevation.difficulty }}</span>
+              <span v-if="b.stats && b.stats.quality && b.stats.quality.stars != null" class="rb-row-stars" title="骑行路线质量评分">{{ starsToHtml(b.stats.quality.stars) }}</span>
+              <button class="icon" style="margin-left:auto" title="删除路书" @click.stop="removeRb(b)" v-html="ICON_TRASH"></button>
+            </div>
+            <div v-if="rbExpandedId === b.id" class="rb-preview">
+              <div v-if="!rbExpandedBook" class="muted" style="font-size:12px">载入中…</div>
+              <div v-else class="rb-preview-grid">
+                <!-- 左：路线图（同编辑器的本地矢量底图，静态小地图）+ 信息行 -->
+                <div class="rb-preview-info">
+                  <div v-if="rbExpandedThumbGeom" class="rb-thumb">
+                    <div v-if="rbExpandedThumb" v-html="rbExpandedThumb" style="height:220px"></div>
+                    <div v-else id="rb-thumb-map" style="height:220px;border-radius:8px;overflow:hidden"></div>
+                  </div>
+                  <div v-else class="muted" style="font-size:12px;padding:6px 0">（无已存几何，画不出路线图）</div>
+                  <!-- 表头已有的模式/里程/时长/星标不再重复；此处只留表头没有的信息 -->
+                  <div class="rb-preview-row" v-if="rbExpandedBook.points && rbExpandedBook.points.length"><span>{{ rbExpandedBook.loop ? '环形起点' : '起点' }}</span><span>{{ rbExpandedBook.points[0].name || '未命名' }}</span></div>
+                  <div class="rb-preview-row" v-if="rbExpandedBook.loop_center"><span>环绕中心</span><span>{{ rbExpandedBook.loop_center.name || '未命名' }}</span></div>
+                  <div class="rb-preview-row" v-if="!rbExpandedBook.loop && rbExpandedBook.points && rbExpandedBook.points.length >= 2"><span>终点</span><span>{{ rbExpandedBook.points[rbExpandedBook.points.length-1].name || '未命名' }}</span></div>
+                  <div class="rb-preview-row" v-if="rbExpandedWaypoints.length"><span>途经点</span><span>{{ rbExpandedWaypoints.join(' → ') }}</span></div>
+                  <div class="rb-preview-row" v-if="rbExpandedStops.length"><span>停靠</span><span>{{ rbExpandedStops.join('、') }}</span></div>
+                  <div class="rb-preview-row" v-if="rbExpandedLandmarks.length"><span>沿途关键点</span><span>{{ rbExpandedLandmarks.map(kp => kp.name).join(' · ') }}</span></div>
+                  <div class="rb-preview-row"><span>更新时间</span><span>{{ fmtEpochMin(rbExpandedBook.updated_epoch) }}</span></div>
+                </div>
+                <!-- 右：海拔剖面（选中才拉：详情 / 剖面两请求各自降级；星标已在表头展示，不再重复） -->
+                <div class="rb-preview-elev" style="min-width:0">
+                  <template v-if="rbExpandedElev && rbExpandedElev.svg">
+                    <div class="rb-elev-svg" v-html="rbExpandedElev.svg"></div>
+                    <div class="rb-seg-totals muted" style="font-size:12px;margin-top:4px">{{ rbExpandedElev.text }}</div>
+                  </template>
+                  <div v-else-if="rbExpandedProfile" class="muted" style="font-size:12px;padding:6px 0">{{ (rbExpandedElev && rbExpandedElev.text) || '海拔未取得（本机无本地 DEM 且在线反查不可用/未开启）' }}</div>
+                  <div v-else-if="rbExpandedProfile === false" class="muted" style="font-size:12px;padding:6px 0">暂无海拔数据（该路书没有已存几何线，或剖面请求失败）</div>
+                  <div v-else class="muted" style="font-size:12px;padding:6px 0">海拔剖面载入中…</div>
+                </div>
+              </div>
+              <div class="actions" style="margin-top:8px">
+                <button class="primary" @click="openRb(b.id)">打开编辑</button>
+                <button class="sec" v-html="ICON_DOWNLOAD + ' 导出 GPX'" @click="exportRbGpx(b)"></button>
+                <button class="sec" :disabled="rbBusy" @click="duplicateRb(b)">复制新建</button>
+                <button class="sec" @click="removeRb(b)">删除</button>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -3268,9 +3574,14 @@ createApp({
             <span style="margin-left:auto" class="muted">{{ rbEditor.id ? '#'+rbEditor.id : '新建' }}</span>
           </div>
           <div class="form-inline" style="margin-top:10px">
-            <div class="field">
+            <div class="field" style="flex:1 1 260px">
               <label>名称</label>
-              <input :value="rbEditor.name" placeholder="未命名" @input="rbSet({type:'setName',name:$event.target.value})" />
+              <div style="display:flex;gap:6px">
+                <input :value="rbEditor.name" placeholder="留空则按起终点自动命名" style="flex:1;min-width:120px"
+                       @input="rbSet({type:'setName',name:$event.target.value})" />
+                <button class="sec" style="height:34px;flex:0 0 auto" title="按起终点/类型/模式重新生成默认名" @click="rbAutoName(true)">自动取名</button>
+              </div>
+              <span v-if="!rbEditor.nameManual" class="muted" style="font-size:11px;display:block">当前为自动命名：起终点/模式变化会跟着改；输入名字后即固定为手动</span>
             </div>
             <div class="field">
               <label>模式</label>
@@ -3315,6 +3626,7 @@ createApp({
               @blur="focusRbPoint(null)"
               @change="setRbPointName(0, $event, 'start')"
             />
+            <div v-if="debugMarkerCoords && rbEditor.points.length && rbEditor.points[0].hasCoords" class="rb-coord-line">{{ fmtCoord(rbEditor.points[0].lat, rbEditor.points[0].lng) }}</div>
             <div v-if="rbEditor.points.length && (rbEditor.points[0].candidates || []).length" class="rb-candidates">
               <button v-for="c in (rbEditor.points[0].candidates || [])" :key="c.id" class="rb-cand" @click="pickRbCandidate(0, c)" :title="c.display || c.name">
                 <span class="rb-cand-name">{{ c.name }} <span v-if="c.kind" class="muted rb-cand-tag">{{ KIND_LABEL[c.kind] || '' }}</span></span>
@@ -3341,6 +3653,7 @@ createApp({
               @blur="focusRbPoint(null)"
               @change="setRbLoopCenterName($event)"
             />
+            <div v-if="debugMarkerCoords && rbEditor.loopCenter && rbEditor.loopCenter.hasCoords" class="rb-coord-line">{{ fmtCoord(rbEditor.loopCenter.lat, rbEditor.loopCenter.lng) }}</div>
             <div v-if="rbEditor.loopCenter && (rbEditor.loopCenter.candidates || []).length" class="rb-candidates">
               <button v-for="c in rbEditor.loopCenter.candidates" :key="c.id" class="rb-cand" @click="pickRbLoopCenterCandidate(c)" :title="c.display || c.name">
                 <span class="rb-cand-name">{{ c.name }}</span>
@@ -3372,6 +3685,7 @@ createApp({
                    @change="setRbPointName(i+1, $event)" />
                 <button class="icon" title="删除途经点" @click="removeRbPoint(p)" v-html="ICON_TRASH"></button>
               </div>
+              <div v-if="debugMarkerCoords && p.hasCoords" class="rb-coord-line">{{ fmtCoord(p.lat, p.lng) }}</div>
               <span v-if="!p.hasCoords && !(p.candidates || []).length && p.searching" class="muted" style="font-size:11px;color:var(--accent)">在线搜索中...</span>
               <span v-else-if="!p.hasCoords && !(p.candidates || []).length" class="muted" style="font-size:11px;color:var(--warn)">未匹配，请用地图选点</span>
               <div v-if="(p.candidates || []).length" class="rb-candidates">
@@ -3412,6 +3726,7 @@ createApp({
               @blur="focusRbPoint(null)"
               @change="setRbPointName(rbEditor.points.length - 1, $event, 'end')"
             />
+            <div v-if="debugMarkerCoords && rbEditor.points.length >= 2 && rbEditor.points[rbEditor.points.length-1].hasCoords" class="rb-coord-line">{{ fmtCoord(rbEditor.points[rbEditor.points.length-1].lat, rbEditor.points[rbEditor.points.length-1].lng) }}</div>
             <div v-if="rbEditor.points.length >= 2 && (rbEditor.points[rbEditor.points.length-1].candidates || []).length" class="rb-candidates">
               <button v-for="c in (rbEditor.points[rbEditor.points.length-1].candidates || [])" :key="c.id" class="rb-cand" @click="pickRbCandidate(rbEditor.points.length - 1, c)" :title="c.display || c.name">
                 <span class="rb-cand-name">{{ c.name }} <span v-if="c.kind" class="muted rb-cand-tag">{{ KIND_LABEL[c.kind] || '' }}</span></span>
@@ -3473,24 +3788,6 @@ createApp({
           </div>
         </div>
 
-        <div class="actions" style="flex:1 1 100%;display:flex;gap:8px;flex-wrap:wrap;margin-top:2px">
-          <button class="primary" :disabled="rbBusy" @click="saveRb">保存</button>
-          <button v-html="ICON_DOWNLOAD+' GPX'" @click="exportRbGpx"></button>
-          <button v-html="ICON_DOWNLOAD+' 路书 zip'" @click="exportRbZip"></button>
-          <button @click="loadRbNav">导航交接</button>
-          <span v-if="rbRegionStatus" class="muted" style="font-size:11px;margin-left:auto;max-width:60%">{{ rbRegionStatus }}</span>
-        </div>
-
-        <div v-if="rbEditor.nav" class="panel" style="padding:14px;flex:1 1 100%">
-          <h2>导航交接</h2>
-          <div class="actions">
-            <a v-if="rbEditor.nav.tencent" class="button" :href="rbEditor.nav.tencent" @click.prevent="openRbNav(rbEditor.nav.tencent)">腾讯地图</a>
-            <a v-if="rbEditor.nav.amap" class="button" :href="rbEditor.nav.amap" @click.prevent="openRbNav(rbEditor.nav.amap)">高德地图</a>
-            <span class="muted" style="font-size:12px">在线动作，默认关，逐次确认后才会打开外部导航</span>
-          </div>
-          <textarea readonly style="width:100%;height:110px">{{ rbEditor.nav.text }}</textarea>
-        </div>
-
         <!-- 海拔剖面（平滑曲线）+ 爬坡单元（左右排列，点行高亮地图/加深曲线色带） -->
         <div v-if="rbElevProfile && elevSvgHtml" class="panel" style="padding:14px;flex:1 1 100%">
           <h2>海拔剖面与爬坡单元 <span class="muted" style="font-size:12px">(曲线上的 ①② 对应右侧爬坡单元 · 点行高亮地图)</span></h2>
@@ -3530,6 +3827,13 @@ createApp({
               <div v-else class="muted" style="font-size:12px">无显著爬坡（净爬升 ≥30m 且 长度 ≥0.5km）</div>
             </div>
           </div>
+        </div>
+
+        <!-- 保存/GPX 固定收在编辑器最底部（海拔/评分之后），不再夹在地图与剖面之间 -->
+        <div class="actions" style="flex:1 1 100%;display:flex;gap:8px;flex-wrap:wrap;margin-top:2px">
+          <button class="primary" :disabled="rbBusy" @click="saveRb">保存</button>
+          <button v-html="ICON_DOWNLOAD+' GPX'" @click="exportRbGpx(rbEditor)"></button>
+          <span v-if="rbRegionStatus" class="muted" style="font-size:11px;margin-left:auto;max-width:60%">{{ rbRegionStatus }}</span>
         </div>
       </div>
     </div>

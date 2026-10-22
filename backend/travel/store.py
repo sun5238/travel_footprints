@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -12,9 +13,9 @@ from sqlalchemy.engine import Engine
 
 from . import backup
 from . import city_coords as city_coords_table
+from . import dem
 from . import media as media_lib
 from .gpx import routebook_to_gpx
-from .nav import nav_links
 from .routing import (
     AStarBudgetExceeded,
     RoutingGraph,
@@ -30,7 +31,6 @@ from .routing import (
     plan_route,
     route_time_min,
 )
-from .routebook_pack import read_routebook_zip, write_routebook_zip
 from .poi_sidecar import PoiSidecar
 from .quality import _min_dist_to_polyline_m, key_landmarks, score_route
 from .config import DEFAULT_TIMEZONE, ensure_layout, resolve_data_root
@@ -161,6 +161,10 @@ def _covers_bbox(outer: tuple[float, float, float, float], inner: tuple[float, f
 
 # 走廊命中判定留的余量（km）：请求点擦着带边也认，省一次 5–8s 重建
 _CORRIDOR_MARGIN_KM = 2.0
+
+# 走廊建图互斥：让"进锁前判缓存"与"真正开建"之间没有窗口——否则预热任务刚建好的图会被
+# 排队中的规划请求无视、白白再建一遍（实测并发 20.7s vs 复用 3.2s）。见 `_ensure_corridor_graph`。
+_CORRIDOR_BUILD_LOCK = threading.Lock()
 
 
 def _corridor_covers(shape: dict | None, points: list[tuple[float, float]]) -> bool:
@@ -901,6 +905,8 @@ class Archive:
             # 重算落库时同步记忆覆盖的 mode（避免参数漂移）
             if mode is not None:
                 book.mode = eff_mode
+            # 重算 = 几何必然变化 → 计算快照随之重算（此时 graph 就在手边，评分不另建图）
+            self._refresh_routebook_stats(book)
             book.updated_epoch = _now_epoch()
             s.commit()
             points = _fetch_route_points(s, routebook_id)
@@ -939,6 +945,7 @@ class Archive:
             if "geometry_source" in fields and fields["geometry_source"] is not None:
                 if fields["geometry_source"] not in ("engine", "override"):
                     raise ValueError(f"未知几何来源: {fields['geometry_source']}")
+            prev_geometry_json = book.geometry_json  # 快照是否重算的判据（见下方）
             for key, value in fields.items():
                 if key in allowed and value is not None:
                     setattr(book, key, value)
@@ -950,6 +957,10 @@ class Archive:
                 _replace_route_points(s, routebook_id, _norm_route_points(fields["points"]))
             if "stops" in fields and fields["stops"] is not None:
                 _replace_route_stops(s, routebook_id, _norm_route_stops(fields["stops"]))
+            # 计算快照：几何真的变了（新串 ≠ 旧串）才重算——保存每回都带 geometry_json，
+            # 没改线就不必再花 DEM 采样/评分的钱。
+            if "geometry_json" in fields and fields["geometry_json"] != prev_geometry_json:
+                self._refresh_routebook_stats(book)
             book.updated_epoch = _now_epoch()
             s.commit()
             points = _fetch_route_points(s, routebook_id)
@@ -987,9 +998,11 @@ class Archive:
         ]
         located = [p for p in points if p.get("lat") is not None and p.get("lng") is not None]
         manual = _parse_manual_segments(book.manual_segments)
-        return _compute_candidates(
+        cands = _compute_candidates(
             graph, located, manual, eff_mode, eff_profile, pois or None, count
         )
+        self._mark_candidate_extras(cands, graph, eff_mode)
+        return cands
 
     def _ensure_graph(
         self, points: list | None = None, mode: str = "driving", *, loop: dict | None = None
@@ -1121,6 +1134,59 @@ class Archive:
         else:
             swne = corridor_bbox(pts, buffer_km_for(pts))
             anchor = radius_km = None
+        # 建图互斥 + **锁内复查**：调用方（`_graph_for_points`）是在进这里之前判的缓存，
+        # 排队期间预热任务/另一个请求完全可能把同一条走廊建好并挂上。不复查就会拿旧判断
+        # 再建一遍——实测 openRb 并发时规划 20.7s，而"预热完成后再规划"只要 3.2s，
+        # 多出来的 17s 就是这一次白建。锁内再看一眼，命中就直接复用。
+        # 注：`_BUILD_LOCK`（packbuild 内）另行保证子进程与 osmium 工作目录不并发，
+        # 两把锁的获取顺序恒为 store → packbuild，不会死锁。
+        with _CORRIDOR_BUILD_LOCK:
+            if self._corridor_already_covered(pts, loop, fixed_bbox, swne):
+                assert self._routing_graph is not None
+                return self._routing_graph, self._poi_sidecar, self._corridor_shape
+            return self._ensure_corridor_graph_locked(
+                pts, mode, loop=loop, swne=swne, anchor=anchor, radius_km=radius_km,
+                fixed_bbox=fixed_bbox,
+            )
+
+    def _corridor_already_covered(
+        self,
+        pts: list[tuple[float, float]],
+        loop: dict | None,
+        fixed_bbox: tuple[float, float, float, float] | None,
+        swne: tuple[float, float, float, float],
+    ) -> bool:
+        """锁内复查：当前内存图是否已经能罩住这次请求的走廊（罩得住就别再建）。"""
+        if self._routing_graph is None or self._corridor_shape is None:
+            return False
+        # 环线：`_request_points` 只看 loop（锚点+环绕中心），points 传空即可——别把
+        # 这里的 (lat,lng) 元组喂进去，它按 dict 取值（`p["lat"]`）会直接抛。
+        if loop is not None:
+            return self._corridor_hit(_request_points([], loop), need=swne)
+        return self._corridor_hit(pts, need=swne)
+
+    def _ensure_corridor_graph_locked(
+        self,
+        pts: list[tuple[float, float]],
+        mode: str,
+        *,
+        loop: dict | None,
+        swne: tuple[float, float, float, float],
+        anchor: tuple[float, float] | None,
+        radius_km: float | None,
+        fixed_bbox: tuple[float, float, float, float] | None,
+    ) -> tuple[RoutingGraph, PoiSidecar | None, dict] | None:
+        """`_ensure_corridor_graph` 的锁内主体（锁由调用方持有）。"""
+        from . import pbfstore
+        from .corridor import (
+            adaptive_corridor,
+            buffer_from_bbox,
+            line_corridor,
+            loop_corridor,
+            radius_from_bbox,
+        )
+        from .packbuild import build_graph_subprocess
+
         pbfs = pbfstore.covers(self.root, swne)
         if not pbfs:
             return None
@@ -1225,20 +1291,58 @@ class Archive:
         ]
         located = [p for p in norm_points if p.get("lat") is not None and p.get("lng") is not None]
         manual = _parse_manual_segments(manual_raw)
-        return _compute_candidates(graph, located, manual, mode, _ALT_PROFILES[0], pois or None, count)
+        cands = _compute_candidates(graph, located, manual, mode, _ALT_PROFILES[0], pois or None, count)
+        self._mark_candidate_extras(cands, graph, mode)
+        return cands
 
-    def profile_from_line(self, line: dict[str, Any] | None) -> dict[str, Any]:
+    def _mark_candidate_extras(
+        self, cands: list[dict[str, Any]], graph: RoutingGraph, mode: str
+    ) -> None:
+        """给每条候选线挂「沿途关键点」+「骑行质量星级」——规划一次就全部定死，
+        前端切换备选零请求秒换标注与星级。
+
+        图与侧车此刻都已在手边（同一请求里建的，见 `_key_landmarks_for` 的成对说明），
+        纯计算不加网络；任何异常都只让那一项缺省，绝不阻塞规划主流程。
+
+        星级**不带海拔**（`score_route` 的 elevation 可选）：海拔只以"爬升 >10 m/km"的
+        惩罚进入舒适度维度（见 `score_comfort`），绝大多数路线罚 0、与剖面端点结果一致；
+        真·爬坡线的这一项稍乐观，剖面端点回来会以带海拔的重算值覆盖（前端后到者优先）。
+        """
+        side = self._poi()
+        want_quality = mode == "cycling"  # 星级是骑行评分口径，其它模式不算
+        for c in cands:
+            coords = ((c.get("line") or {}).get("coordinates")) or []
+            try:
+                c["landmarks"] = key_landmarks(coords, graph, side) if len(coords) >= 2 else []
+            except Exception:  # noqa: BLE001 - 标注是锦上添花
+                c["landmarks"] = []
+            if not want_quality or len(coords) < 2:
+                continue
+            try:
+                c["quality"] = score_route(graph, coords, side)
+            except Exception:  # noqa: BLE001 - 星级是锦上添花
+                pass
+
+    def profile_from_line(
+        self, line: dict[str, Any] | None, *, landmarks: bool = True
+    ) -> dict[str, Any]:
         """按一条 GeoJSON LineString 算海拔剖面 + 爬坡单元（草稿与已存在共用，不落库）。
 
         附带骑行质量评分 ``quality``（见 quality.py）；评分任何异常都只略过、不阻塞剖面。
+
+        ``landmarks=False``：**跳过**沿途关键点计算。现在标签主要随规划候选返回
+        （见 ``_mark_candidate_extras``）/ 随快照落库，前端已有标签时就别再算一遍
+        （key_roads + key_spots 在长路线上不便宜）。仍保留 True 作兜底：手绘覆盖线、
+        旧数据没有别处的标签来源时走这里。
         """
         coords = ((line or {}).get("coordinates")) or []
-        result = _elevation_profile_from_coords(coords, self.root / "tmp" / "terrain_zxy")
+        result = _elevation_profile_from_coords(coords, dem.cache_dir(self.root))
         result["quality"] = self._quality_for(coords, result)
         # 沿途关键点（主要街道 + 地标景点）供地图标注。放在 quality **之后**：
         # 它依赖"图与其 POI 侧车已就位"，而 `_quality_for` 里的 `_ensure_graph` 正好是
         # 触发建图/配侧车的那一步（见 `_key_landmarks_for` 的注释）。
-        result["landmarks"] = self._key_landmarks_for(coords)
+        if landmarks:
+            result["landmarks"] = self._key_landmarks_for(coords)
         return result
 
     def _quality_for(self, coords: list, elevation: dict[str, Any] | None = None) -> dict[str, Any] | None:
@@ -1280,11 +1384,80 @@ class Archive:
         coords = (((book.get("geometry") or {}).get("geojson")) or {}).get("coordinates") or []
         if len(coords) < 2:
             raise ValueError("路书无有效几何，无法评分")
-        elev = _elevation_profile_from_coords(coords, self.root / "tmp" / "terrain_zxy")
+        elev = _elevation_profile_from_coords(coords, dem.cache_dir(self.root))
         q = self._quality_for(coords, elev)
         if q is None:
             raise ValueError("无路网包，无法评分（请先构建/载入区域路网包）")
         return q
+
+    def _compute_routebook_stats(self, book: RouteBook) -> dict[str, Any]:
+        """按当前几何算计算快照（elevation + 骑行 quality；尽力而为，内部不抛错）。
+
+        - elevation：**只读本地 DEM 缓存**（``dem_cache``；allow_online=False——保存动作
+          绝不能悄悄出网）。编辑器打开路书时已按走廊预热过同一份缓存，故保存通常命中 →
+          剖面随保存落库、列表零请求秒出。缓存无覆盖 → None（不按距离粗算难度）。
+        - quality：只对骑行书算（展示口径就是骑行评分），复用 `_quality_for`
+          （无路网包/任何异常 → None，不阻塞）。
+        """
+        stats: dict[str, Any] = {"computed_epoch": _now_epoch()}
+        coords: list[list[float]] = []
+        try:
+            geo = _parse_geojson(book.geometry_json)
+            coords = list((geo or {}).get("coordinates") or [])
+        except Exception:  # noqa: BLE001 - 坏几何 → 空快照
+            coords = []
+        if len(coords) >= 2:
+            try:
+                prof = _elevation_profile_from_coords(
+                    coords, dem.cache_dir(self.root), allow_online=False
+                )
+                if _profile_coverage(prof["profile"]) >= _PROFILE_COVERAGE_MIN:
+                    stats["elevation"] = prof
+            except Exception:  # noqa: BLE001 - 无高程不阻塞
+                pass
+            if book.mode == "cycling":
+                stats["quality"] = self._quality_for(coords, stats.get("elevation"))
+            # 沿途关键点快照：预览页/再次打开时零请求秒出标注。
+            stats["landmarks"] = self._stats_landmarks(coords)
+        return stats
+
+    def _stats_landmarks(self, coords: list) -> list[dict[str, Any]]:
+        """快照版沿途关键点。**只在图已就绪时算**（编辑会话里规划/剖面用同一张图，
+        保存时图必然在内存）——绝不在保存路径上现建走廊图，避免保存变慢/出网。"""
+        if len(coords) < 2:
+            return []
+        try:
+            pts = [{"lat": c[1], "lng": c[0]} for c in coords]
+            if not self.graph_ready_for(pts):
+                return []
+            return self._key_landmarks_for(coords)
+        except Exception:  # noqa: BLE001 - 快照是锦上添花
+            return []
+
+    def _refresh_routebook_stats(self, book: RouteBook) -> None:
+        """几何变化后重算并落 stats_json；任何失败 → 置 None，绝不让保存挂掉。"""
+        try:
+            book.stats_json = json.dumps(self._compute_routebook_stats(book), ensure_ascii=False)
+        except Exception:  # noqa: BLE001 - 快照是锦上添花
+            book.stats_json = None
+
+    def set_routebook_elevation(self, routebook_id: int, elevation: dict[str, Any]) -> None:
+        """把算出的海拔剖面写穿进 stats_json（只并 ``elevation`` 键，不碰 quality/landmarks）。
+
+        查看端点现场（在线兜底）算出剖面后调用：下次列表/详情/剖面端点直接吃快照，零请求秒出。
+        任何失败静默——写穿是缓存优化，绝不能把查看请求带崩。
+        """
+        try:
+            with self._session() as s:
+                book = s.get(RouteBook, routebook_id)
+                if book is None:
+                    return
+                stats = _parse_stats(book.stats_json) or {}
+                stats["elevation"] = elevation
+                book.stats_json = json.dumps(stats, ensure_ascii=False)
+                s.commit()
+        except Exception:  # noqa: BLE001 - 写穿失败不影响本次返回
+            pass
 
     def loop_draft(
         self,
@@ -1349,6 +1522,7 @@ class Archive:
                 max_candidates=max_candidates,
             )
             if enclosing:
+                self._mark_candidate_extras(enclosing, graph, mode)
                 return enclosing
             # 落空（该模式路网里没有包围中心点的闭环，如湖心处路网成树/环湖路缺口）：
             # 不空手而归，退回下面的"过锚点现成环"逻辑，能出就出。
@@ -1364,15 +1538,17 @@ class Archive:
             coords, total_m, _ = _compute_segments(
                 graph, chain, manual, mode, _ALT_PROFILES[0], pois or None
             )
-            return [
+            closed_chain = [
                 {
                     "line": {"type": "LineString", "coordinates": coords},
                     "distance_km": round(total_m / 1000.0, 1),
                     "time_min": route_time_min(graph, coords, mode),
                 }
             ]
+            self._mark_candidate_extras(closed_chain, graph, mode)
+            return closed_chain
         # 无途经点 → 多源 BFS 环收割（现成环检测）
-        return plan_loop_candidates(
+        loops = plan_loop_candidates(
             graph,
             chain_points[0]["lat"],
             chain_points[0]["lng"],
@@ -1381,6 +1557,8 @@ class Archive:
             max_perimeter_km=max_perimeter_km,
             max_candidates=max_candidates,
         )
+        self._mark_candidate_extras(loops, graph, mode)
+        return loops
 
     def export_routebook_gpx(self, routebook_id: int) -> str:
         """路书 → GPX 1.1 `<rte>` 文本（S5/S6，供浏览器下载）。"""
@@ -1389,45 +1567,39 @@ class Archive:
             raise ValueError(f"路书不存在: {routebook_id}")
         return routebook_to_gpx(book["name"], book["points"])
 
-    def routebook_nav(self, routebook_id: int) -> dict[str, Any]:
-        """路书导航交接三件套（S7：腾讯/高德深链 + 文本兜底）。"""
-        book = self.get_routebook(routebook_id)
-        if book is None:
-            raise ValueError(f"路书不存在: {routebook_id}")
-        return nav_links(book["name"], book["mode"], book["points"])
+    
+    def duplicate_routebook(self, routebook_id: int) -> dict[str, Any]:
+        """复制路书为新的一本（新 id，原名 + "副本"），不改原件。
 
-    def export_routebook(self, routebook_id: int) -> Path:
-        """把路书打成自包含 zip（exports/routebook-<id>.zip）。"""
-        book = self.get_routebook(routebook_id)
-        if book is None:
+        点名/坐标/停靠/几何/里程/环线/选路微调原样带过（换起终点改路线即"基于此新建"）。
+        """
+        src = self.get_routebook(routebook_id)
+        if src is None:
             raise ValueError(f"路书不存在: {routebook_id}")
-        dest = self.root / "exports" / f"routebook-{routebook_id}.zip"
-        return write_routebook_zip(book, dest)
-
-    def import_routebook(self, zip_path: Path) -> dict[str, Any]:
-        """导入路书包 → 新建一本（同名不覆盖），还原几何/里程精确态。"""
-        data = read_routebook_zip(zip_path)
-        lc = data.get("loop_center")  # manifest 里是已解析对象 → 落库需转回 raw JSON 串
+        loop_center = src.get("loop_center")  # 已解析对象 → 落库需转回 raw JSON 串
         book = self.create_routebook(
-            data["name"],
-            mode=data["mode"],
-            points=data["points"],
-            stops=data["stops"],
-            loop=data.get("loop", False),
-            loop_center=json.dumps(lc, ensure_ascii=False) if lc else None,
+            f"{src['name']} 副本",
+            mode=src["mode"],
+            points=src["points"],
+            stops=src["stops"],
+            loop=bool(src.get("loop")),
+            loop_center=json.dumps(loop_center, ensure_ascii=False) if loop_center else None,
         )
+        geometry = src.get("geometry") or {}
         fields: dict[str, Any] = {}
-        if data.get("geometry_json"):
-            fields["geometry_json"] = data["geometry_json"]
-            fields["geometry_source"] = data["geometry_source"]
-        if data.get("mileage_km") is not None:
-            fields["mileage_km"] = data["mileage_km"]
-            fields["mileage_manual"] = data["mileage_manual"]
-        if data.get("duration_min") is not None:
-            fields["duration_min"] = data["duration_min"]
-        if fields:
-            return self.update_routebook(book["id"], fields)
-        return book
+        if geometry.get("geojson") is not None:
+            fields["geometry_json"] = json.dumps(geometry["geojson"], ensure_ascii=False)
+            fields["geometry_source"] = geometry.get("source") or "engine"
+        if src.get("mileage_km") is not None:
+            fields["mileage_km"] = src["mileage_km"]
+            fields["mileage_manual"] = bool(src.get("mileage_manual"))
+        if src.get("duration_min") is not None:
+            fields["duration_min"] = src["duration_min"]
+        if src.get("manual_segments"):
+            fields["manual_segments"] = json.dumps(src["manual_segments"], ensure_ascii=False)
+        if not fields:
+            return book
+        return self.update_routebook(book["id"], fields)
 
     def delete_routebook(self, routebook_id: int) -> None:
         with self._session() as s:
@@ -1534,11 +1706,29 @@ def _odd(n: int) -> int:
     return n if n % 2 == 1 else n + 1
 
 
-def _elevation_profile_from_coords(coords: list[list[float]], tiles_dir: Any = None) -> dict[str, Any]:
+# 本地缓存剖面需覆盖 ≥ 这个比例的采样点才算"完整"，否则回落在线。
+# 本地缓存是**稀疏 LRU**（只存看过的区域），部分覆盖会低估爬升/画断线——比 0.9 低的
+# 一律当"没覆盖"（保存路径宁可不落库，查看路径走在线点高程）。
+_PROFILE_COVERAGE_MIN = 0.9
+
+
+def _profile_coverage(profile: list[dict[str, Any]]) -> float:
+    """剖面的有效高程覆盖率（0..1）；空剖面 → 0。"""
+    if not profile:
+        return 0.0
+    return sum(1 for p in profile if p["ele"] is not None) / len(profile)
+
+
+def _elevation_profile_from_coords(
+    coords: list[list[float]], dem_dir: Any = None, allow_online: bool = True
+) -> dict[str, Any]:
     """按一条 LineString 坐标（[lng,lat]）算海拔剖面 + 爬坡单元（草稿与已存通用）。
 
-    - 采样优先**本地 DEM**（~100m 重采样 + ~500m 箱型平滑）；无本地 DEM 回落在线 SRTM90m
-      （0.4km / ≤96 点）。采样失败 → ele 全 None。
+    - 采样优先**本地 DEM 缓存**（``dem_dir`` = ``dem_cache``；~100m 重采样 + ~500m 箱型
+      平滑）——但要求覆盖率 ≥ ``_PROFILE_COVERAGE_MIN``（稀疏缓存只盖一段时不能算数）。
+    - 本地不足则回落在线点高程 open-meteo（0.4km / ≤96 点）。采样失败 → ele 全 None。
+    - ``allow_online=False``（保存路径的 stats 快照用）：绝不联网，本地不足就只有
+      空剖面（ele=None），调用方按"无高程"处理。
     - climbs：连续上升段（谷→峰）检测出的爬坡单元（无有效高程/有缺口 → 空）。
     Returns: {"profile":[{d_km,ele}], "climbs":[...], "total_km", "ascent_m|None",
               "avg_slope_pct|None", "max_slope_pct|None", "difficulty"}
@@ -1548,12 +1738,16 @@ def _elevation_profile_from_coords(coords: list[list[float]], tiles_dir: Any = N
     from .slope import box_smooth, detect_climbs, route_profile
 
     profile: list[dict[str, Any]] | None = None
-    if tiles_dir is not None and Path(tiles_dir).exists():
-        dem = route_profile(coords, Path(tiles_dir), step_m=100.0)
-        if any(p["ele"] is not None for p in dem):
-            profile = dem
+    if dem_dir is not None and Path(dem_dir).exists():
+        local_prof = route_profile(coords, Path(dem_dir), step_m=100.0)
+        if _profile_coverage(local_prof) >= _PROFILE_COVERAGE_MIN:
+            profile = local_prof
     if profile is None:
-        profile = _online_profile(coords)
+        if not allow_online:
+            # 本地 DEM 无覆盖且不许联网：给最小占位剖面（ele 全 None），语义 = "无高程"
+            profile = [{"d_km": 0.0, "ele": None}]
+        else:
+            profile = _online_profile(coords)
 
     total_km = _coords_total_km(coords)
     d = [p["d_km"] for p in profile]
@@ -1606,13 +1800,23 @@ def _elevation_profile_from_coords(coords: list[list[float]], tiles_dir: Any = N
 
 
 def elevation_profile(archive: "Archive", routebook_id: int) -> dict[str, Any]:
-    """整条路线海拔剖面 + 爬坡单元（海拔曲线源）。按路书已存几何取坐标；优先本地 DEM。"""
+    """整条路线海拔剖面 + 爬坡单元（海拔曲线源）。按路书已存几何取坐标。
+
+    顺序：① 库内快照（保存时已算、与几何同步）→ 直接返回；② 本地 DEM 缓存；③ 在线点高程兜底。
+    ②/③ 算出有效高程后**回写 stats_json（写穿）**——下次（列表/详情/本端点）零请求秒出。
+    """
     book = archive.get_routebook(routebook_id)
     if book is None:
         raise ValueError(f"路书不存在: {routebook_id}")
+    snap = ((book.get("stats") or {}).get("elevation")) or None
+    if snap and _profile_coverage(snap.get("profile", [])) >= _PROFILE_COVERAGE_MIN:
+        return snap
     geo = (book.get("geometry") or {}).get("geojson")
     coords = (geo or {}).get("coordinates") or []
-    return _elevation_profile_from_coords(coords, archive.root / "tmp" / "terrain_zxy")
+    prof = _elevation_profile_from_coords(coords, dem.cache_dir(archive.root))
+    if _profile_coverage(prof["profile"]) >= _PROFILE_COVERAGE_MIN:
+        archive.set_routebook_elevation(routebook_id, prof)  # 写穿：下次走 ① 秒出
+    return prof
 
 
 def segments_metrics(archive: "Archive", routebook_id: int) -> dict[str, Any]:  # noqa: C901 - 呈现层聚合
@@ -1899,6 +2103,17 @@ def _parse_geojson(raw: str | None) -> Any | None:
         return None
 
 
+def _parse_stats(raw: str | None) -> dict[str, Any] | None:
+    """解析 stats_json 计算快照（空/损坏/非 dict → None；不抛错，展示层按无快照处理）。"""
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def _parse_loop_center(raw: str | None) -> dict[str, Any] | None:
     """解析 loop_center JSON（空/损坏/非 dict/缺坐标 → None）。"""
     if not raw:
@@ -1927,6 +2142,8 @@ def _routebook_header(b: RouteBook) -> dict[str, Any]:
         "manual_segments": _parse_manual_segments(b.manual_segments),
         "loop": bool(b.loop),
         "loop_center": _parse_loop_center(b.loop_center),
+        # 计算快照（elevation 剖面/坡度/难度 + 骑行星级；几何变化时后端重算，列表零重算展示）
+        "stats": _parse_stats(b.stats_json),
         "created_epoch": b.created_epoch,
         "updated_epoch": b.updated_epoch,
     }

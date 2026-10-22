@@ -39,7 +39,11 @@ _DIM_LABELS: dict[str, str] = {
 }
 
 # ---- 风景与环境参数 ----
-_SAMPLE_STEP_M = 30.0
+# 采样步长：只影响"面/线的比例型"信号（绿意、水域、负面），这些是**面积比**，实测对步长
+# 不敏感（30m→400m 绿 0.142↔0.135、水 0.129↔0.135）。取 60m：仍≤邻近阈值 100m，
+# 保证"沿途是否沿水"这类判定不会整片漏掉，同时把采样点数压到 30m 的一半。
+# （观景点不走比例，改数独立要素，故与步长无关——见 score_scenery。）
+_SAMPLE_STEP_M = 60.0
 _MAX_SAMPLES = 4000
 _NEAR_WATER_M = 100.0
 _NEAR_VIEWPOINT_M = 100.0
@@ -47,7 +51,9 @@ _NEAR_NEGATIVE_M = 100.0
 _GREEN_FULL = 0.80          # 绿化率满值
 _PROTECTED_FULL = 0.50
 _WATER_FULL = 0.50
-_VIEWPOINT_PER_KM_FULL = 2.0
+# 观景点满值：单位是"**独立观景点个数 / km**"（不是旧的"邻近采样点数/km"）。
+# 0.5 = 每 2km 一个观景点即满分——骑行线能频繁看到打卡点已经很可观了。
+_VIEWPOINT_PER_KM_FULL = 0.5
 _NEGATIVE_FULL = 0.30
 _M_PER_DEG = 111000.0       # 经纬近似换算（区域尺度够用）
 
@@ -106,6 +112,52 @@ def score_by_code(edges: list[tuple[RouteEdge, float]], attr: str) -> tuple[floa
 
 # ---------- ③ 风景与环境 ----------
 
+def _feature_bbox(f: dict) -> tuple[float, float, float, float]:
+    """要素外接框 ``(south, west, north, east)``（点退化成零面积框）。"""
+    c = f["c"]
+    if f["k"] == "point":
+        return (float(c[1]), float(c[0]), float(c[1]), float(c[0]))
+    lats = [p[1] for p in c]
+    lngs = [p[0] for p in c]
+    return (min(lats), min(lngs), max(lats), max(lngs))
+
+
+_EMPTY_IDS: list[int] = []
+
+
+class _FeatureGrid:
+    """要素外接框空间网格：把"每个采样点 × 全部要素"换成"每个点只查自己格子里的候选"。
+
+    没有它时 `score_scenery` 是双重循环：成都 89km 骑行线 **2967 个采样点 × 4514 个面要素**
+    = 1260 万次环测试，再加 280 万次水系折线测距，实测 11.4s。而这些判定里 99.9% 是白做
+    ——每个采样点真正落在其外接框内的要素平均只有 **3.4 个**（全量 5573）。
+
+    正确性：``pad_deg`` 取≥最大邻近阈值（100m）→ 任何一个"距要素 ≤ 阈值"的点，必然落在那
+    个要素**按阈值膨胀后的框**内；而框覆盖到的每个格子都塞了这个要素的编号，故查点自身所在
+    格子一定能取到它。结果与逐要素全扫描**逐位一致**。
+    """
+
+    __slots__ = ("_cell", "_buckets")
+
+    def __init__(self, features: list[dict], pad_deg: float, cell_deg: float = 0.005) -> None:
+        self._cell = cell_deg
+        buckets: dict[tuple[int, int], list[int]] = {}
+        for i, f in enumerate(features):
+            s, w, n, e = _feature_bbox(f)
+            s -= pad_deg
+            w -= pad_deg
+            n += pad_deg
+            e += pad_deg
+            for cy in range(math.floor(s / cell_deg), math.floor(n / cell_deg) + 1):
+                for cx in range(math.floor(w / cell_deg), math.floor(e / cell_deg) + 1):
+                    buckets.setdefault((cy, cx), []).append(i)
+        self._buckets = buckets
+
+    def near(self, lat: float, lng: float) -> list[int]:
+        c = self._cell
+        return self._buckets.get((math.floor(lat / c), math.floor(lng / c)), _EMPTY_IDS)
+
+
 def _resample(coords: list, step_m: float) -> list[tuple[float, float, float]]:
     """沿折线等距重采样 → ``[(lat, lng, dist_m), ...]``（含起点）。"""
     out: list[tuple[float, float, float]] = []
@@ -142,6 +194,28 @@ def _min_dist_to_polyline_m(lat: float, lng: float, pts_lnglat: list) -> float:
     return math.sqrt(best) * _M_PER_DEG if best < math.inf else math.inf
 
 
+def _feature_dist_route_m(f: dict, route_lnglat: list, ring_samples: int) -> tuple[float, tuple[float, float]]:
+    """要素到路线折线的**最短距离**（米）+ 取到该距离的锚点 ``(lng, lat)``。
+
+    - 点：直接测。
+    - 面：环上均匀取 ``ring_samples`` 个顶点，取离路线最近的那个（用质心会落到凹形之外）。
+    - 线：折线顶点（河流/道路这类线要素的顶点足够密）。
+
+    与 `key_spots` 同一套口径，抽出来给"沿途关键点"和"观景点邻近判定"共用。
+    """
+    c = f["c"]
+    if f["k"] == "point":
+        lng, lat = float(c[0]), float(c[1])
+        return _min_dist_to_polyline_m(lat, lng, route_lnglat), (lng, lat)
+    verts = c if f["k"] == "line" else c[:: max(1, len(c) // ring_samples)]
+    best_d, best = math.inf, (float(c[0][0]), float(c[0][1])) if c else (0.0, 0.0)
+    for p in verts:
+        d = _min_dist_to_polyline_m(p[1], p[0], route_lnglat)
+        if d < best_d:
+            best_d, best = d, (float(p[0]), float(p[1]))
+    return best_d, best
+
+
 def score_scenery(coords: list, sidecar: PoiSidecar | None) -> tuple[float | None, dict]:
     """风景与环境 0–5。缺侧车 / 未覆盖 → None（维度剔除）。"""
     if sidecar is None:
@@ -155,51 +229,120 @@ def score_scenery(coords: list, sidecar: PoiSidecar | None) -> tuple[float | Non
         return None, {"reason": "not_covered"}
     pad = _NEAR_WATER_M / _M_PER_DEG
     feats = sidecar.features_in(s - pad, w - pad, n + pad, e + pad)
-    # 预处理：把坐标换成判定/测距用的形态
-    green_rings = [(f, [(p[1], p[0]) for p in f["c"]]) for f in feats
-                   if f["cat"] in _GREEN_CATS and f["k"] == "area"]
-    prot_rings = [(f, [(p[1], p[0]) for p in f["c"]]) for f in feats
-                  if f["cat"] in _PROTECTED_CATS and f["k"] == "area"]
-    water_rings = [(f, [(p[1], p[0]) for p in f["c"]]) for f in feats
-                   if f["cat"] in _WATER_AREA_CATS and f["k"] == "area"]
-    water_lines = [f["c"] for f in feats if f["cat"] in _WATER_LINE_CATS and f["k"] == "line"]
-    vp_feats = [f for f in feats if f["cat"] in _VIEWPOINT_CATS]
-    vp_areas = [[(p[1], p[0]) for p in f["c"]] for f in vp_feats if f["k"] == "area"]
-    vp_lines = [f["c"] for f in vp_feats if f["k"] == "line"]
-    vp_points = [(f["c"][1], f["c"][0]) for f in vp_feats if f["k"] == "point"]
-    neg_areas = [[(p[1], p[0]) for p in f["c"]] for f in feats
-                 if f["g"] == "negative" and f["k"] == "area"]
-    neg_lines = [f["c"] for f in feats if f["g"] == "negative" and f["k"] == "line"]
-    neg_points = [(f["c"][1], f["c"][0]) for f in feats
-                  if f["g"] == "negative" and f["k"] == "point"]
+    # 按类别建索引 → 编号。下面按采样点查网格时，拿到的编号直接查这几张表就知道要跑哪种判定。
+    green_rings: dict[int, list] = {}
+    prot_rings: dict[int, list] = {}
+    water_rings: dict[int, list] = {}
+    water_lines: dict[int, list] = {}
+    vp_ids: list[int] = []          # 观景点：单独走"独立要素计数"，见下
+    neg_rings: dict[int, list] = {}
+    neg_lines: dict[int, list] = {}
+    neg_points: dict[int, tuple[float, float]] = {}
+    for i, f in enumerate(feats):
+        cat, kind, grp = f["cat"], f["k"], f["g"]
+        if kind == "area":
+            ring = [(p[1], p[0]) for p in f["c"]]
+            if cat in _GREEN_CATS:
+                green_rings[i] = ring
+            elif cat in _PROTECTED_CATS:
+                prot_rings[i] = ring
+            elif cat in _WATER_AREA_CATS:
+                water_rings[i] = ring
+            elif grp == "negative":
+                neg_rings[i] = ring
+        else:
+            if cat in _WATER_LINE_CATS and kind == "line":
+                water_lines[i] = f["c"]
+            elif grp == "negative" and kind == "line":
+                neg_lines[i] = f["c"]
+            elif grp == "negative" and kind == "point":
+                neg_points[i] = (f["c"][1], f["c"][0])
+        if cat in _VIEWPOINT_CATS:
+            vp_ids.append(i)
+
+    # 网格的膨胀量取所有邻近阈值里最大的那个（现在是 100m），保证"点→候选"不漏。
+    grid = _FeatureGrid(feats, max(_NEAR_WATER_M, _NEAR_VIEWPOINT_M, _NEAR_NEGATIVE_M) / _M_PER_DEG)
 
     samples = _resample(coords, _SAMPLE_STEP_M)
     if not samples:
         return None, {"reason": "no_samples"}
     total_km = samples[-1][2] / 1000.0
-    ng = nprot = nw = nv = nneg = 0
+    ng = nprot = nw = nneg = 0
+    # 观景点**不按采样点数**计，而是记下"被碰到的独立要素"再精确复核（见下）。
+    vp_touched: set[int] = set()
+    vp_wide = _NEAR_VIEWPOINT_M + _SAMPLE_STEP_M  # 粗筛放宽半格/一格，保证不漏
     for lat, lng, _d in samples:
-        if any(_point_in_ring(ring, lat, lng) for _f, ring in green_rings):
-            ng += 1
-        if any(_point_in_ring(ring, lat, lng) for _f, ring in prot_rings):
-            nprot += 1
-        if any(_point_in_ring(ring, lat, lng) for _f, ring in water_rings) or \
-                any(_min_dist_to_polyline_m(lat, lng, ln) <= _NEAR_WATER_M for ln in water_lines):
-            nw += 1
-        if (any(_point_in_ring(ring, lat, lng) for ring in vp_areas)
-                or any(_min_dist_to_polyline_m(lat, lng, ln) <= _NEAR_VIEWPOINT_M for ln in vp_lines)
-                or any(haversine_km(lat, lng, plat, plng) * 1000.0 <= _NEAR_VIEWPOINT_M
-                       for plat, plng in vp_points)):
-            nv += 1
-        if (any(_point_in_ring(ring, lat, lng) for ring in neg_areas)
-                or any(_min_dist_to_polyline_m(lat, lng, ln) <= _NEAR_NEGATIVE_M for ln in neg_lines)
-                or any(haversine_km(lat, lng, plat, plng) * 1000.0 <= _NEAR_NEGATIVE_M
-                       for plat, plng in neg_points)):
-            nneg += 1
+        # 每类**每个采样点只记一次**（与旧的 `any(...)` 同语义）：一条线同时贴着两条河、
+        # 或落在重叠的两个公园里，都只算"这个点在绿意里"一次。命中即置位，但别 break
+        # ——后面还有观景点要粗筛。
+        hit_g = hit_p = hit_wa = hit_wl = hit_na = hit_nl = hit_np = False
+        for i in grid.near(lat, lng):
+            ring = green_rings.get(i)
+            if ring is not None:
+                if not hit_g and _point_in_ring(ring, lat, lng):
+                    hit_g = True
+                continue
+            ring = prot_rings.get(i)
+            if ring is not None:
+                if not hit_p and _point_in_ring(ring, lat, lng):
+                    hit_p = True
+                continue
+            ring = water_rings.get(i)
+            if ring is not None:
+                if not hit_wa and _point_in_ring(ring, lat, lng):
+                    hit_wa = True
+                continue
+            ln = water_lines.get(i)
+            if ln is not None:
+                if not hit_wl and _min_dist_to_polyline_m(lat, lng, ln) <= _NEAR_WATER_M:
+                    hit_wl = True
+                continue
+            ring = neg_rings.get(i)
+            if ring is not None:
+                if not hit_na and _point_in_ring(ring, lat, lng):
+                    hit_na = True
+                continue
+            ln = neg_lines.get(i)
+            if ln is not None:
+                if not hit_nl and _min_dist_to_polyline_m(lat, lng, ln) <= _NEAR_NEGATIVE_M:
+                    hit_nl = True
+                continue
+            pt = neg_points.get(i)
+            if pt is not None:
+                if not hit_np and haversine_km(lat, lng, pt[0], pt[1]) * 1000.0 <= _NEAR_NEGATIVE_M:
+                    hit_np = True
+                continue
+            # 剩下的只可能是观景点：粗筛（放宽）命中的先记账，循环后统一精算。
+            if i in vp_touched:
+                continue
+            f = feats[i]
+            if f["k"] == "point":
+                pt = (float(f["c"][1]), float(f["c"][0]))
+                if haversine_km(lat, lng, pt[0], pt[1]) * 1000.0 <= vp_wide:
+                    vp_touched.add(i)
+            else:
+                geom = [(p[1], p[0]) for p in f["c"]] if f["k"] == "area" else f["c"]
+                if _min_dist_to_polyline_m(lat, lng, geom) <= vp_wide:
+                    vp_touched.add(i)
+        ng += hit_g
+        nprot += hit_p
+        nw += hit_wa or hit_wl
+        nneg += hit_na or hit_nl or hit_np
+
+    # 观景点：**数独立要素**（每 km 几个），而不是"落在 100m 内的采样点数"——后者随采样密度
+    # 线性缩放（实测 30m→150m 时 0.270→0.067，掉 4 倍），根本不是路线的客观属性。粗筛只放宽
+    # 到 100m+步长，这里对这几个候选按**原始折线**精确复核，结果与采样步长无关。
+    if vp_touched:
+        vp_near = sum(
+            1 for i in vp_touched
+            if _feature_dist_route_m(feats[i], coords, _SPOT_RING_SAMPLES)[0] <= _NEAR_VIEWPOINT_M
+        )
+    else:
+        vp_near = 0
 
     N = len(samples)
     green_r, prot_r, water_r, neg_r = ng / N, nprot / N, nw / N, nneg / N
-    vp_per_km = nv / max(total_km, 0.1)
+    vp_per_km = vp_near / max(total_km, 0.1)
     # 归一子信号加权（绿意为主干；水域/观景点/保护区加成；负面扣分）。
     raw = (0.45 * _norm01(green_r, _GREEN_FULL)
            + 0.25 * _norm01(water_r, _WATER_FULL)
@@ -209,6 +352,7 @@ def score_scenery(coords: list, sidecar: PoiSidecar | None) -> tuple[float | Non
     return score, {
         "green_ratio": round(green_r, 3), "protected_ratio": round(prot_r, 3),
         "water_ratio": round(water_r, 3), "viewpoint_per_km": round(vp_per_km, 3),
+        "viewpoint_count": vp_near,
         "negative_ratio": round(neg_r, 3), "total_km": round(total_km, 1),
     }
 
@@ -360,7 +504,9 @@ def _road_runs(coords: list, graph: RoutingGraph) -> list[tuple[str, str, float,
             j += 1
         # 代表类别取这段里权重最高的一类（一条街可能 secondary/tertiary 混排）
         cat = max(cats, key=lambda c: _ROAD_WEIGHT.get(c, 0.0))
-        out.append((name, cat, length, coords[(i + j) // 2]))  # 锚点取段中点，必在线上
+        # 锚点取**段起点**（进入这条街的位置）而非中点：标在中点读起来像"这一段路中间
+        # 有个地方叫人民南路"，标在起点才是"从这里开始走人民南路"，骑手更容易对上转向。
+        out.append((name, cat, length, coords[i]))
         i = j
     return out
 
@@ -405,30 +551,18 @@ def key_spots(
     # 顶点去比，乘以面要素的环采样数会白烧几百毫秒。1500m 量级的邻近判定不需要那个精度。
     route = [[lng, lat] for lat, lng, _d in _resample(coords, _SPOT_ROUTE_STEP_M)] or coords
     pad = _SPOT_MAX_DIST_M / _M_PER_DEG
+    # 先按类别/是否有名筛出候选，再拿它们（而不是全区要素）建网格：景点通常只有百来个，
+    # 网格极小，且避免了"对几千个无关要素各算一次测距"（与 score_scenery 同一套打法）。
+    pool = [
+        f for f in sidecar.features_in(s - pad, w - pad, n + pad, e + pad)
+        if f.get("n") and f.get("g") == "scenery" and f.get("cat") in _VIEWPOINT_CATS
+        and f["k"] in ("point", "area", "line")
+    ]
     cands: list[tuple[float, dict]] = []
-    for f in sidecar.features_in(s - pad, w - pad, n + pad, e + pad):
-        name = f.get("n")
-        if not name or f.get("g") != "scenery" or f.get("cat") not in _VIEWPOINT_CATS:
-            continue
-        if f["k"] == "point":
-            lng, lat = float(f["c"][0]), float(f["c"][1])
-            d = _min_dist_to_polyline_m(lat, lng, route)
-        elif f["k"] == "area" and len(f["c"]) >= 2:
-            # 面要素：按环采样取**离路线最近的那个顶点**当锚点（用质心可能落在凹形之外）
-            ring = f["c"]
-            step = max(1, len(ring) // _SPOT_RING_SAMPLES)
-            cand: tuple[float, float, float] | None = None  # (距离, lng, lat)
-            for v in ring[::step]:
-                dv = _min_dist_to_polyline_m(v[1], v[0], route)
-                if cand is None or dv < cand[0]:
-                    cand = (dv, float(v[0]), float(v[1]))
-            if cand is None:
-                continue
-            d, lng, lat = cand
-        else:
-            continue
+    for f in pool:
+        d, (lng, lat) = _feature_dist_route_m(f, route, _SPOT_RING_SAMPLES)
         if d <= _SPOT_MAX_DIST_M:
-            cands.append((d, {"kind": "spot", "name": name, "category": f["cat"],
+            cands.append((d, {"kind": "spot", "name": f["n"], "category": f["cat"],
                               "lat": round(lat, 6), "lng": round(lng, 6), "dist_m": round(d)}))
     cands.sort(key=lambda t: t[0])
     # 最小间距：景区和它里面的那座桥/那个观景台往往只隔一两百米，两个标签会叠在一起。

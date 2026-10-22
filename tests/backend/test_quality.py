@@ -83,6 +83,35 @@ def test_scenery_negative_area_lowers_score():
     assert score_scenery(COORDS, with_neg)[1]["negative_ratio"] == 1.0
 
 
+def test_scenery_viewpoint_metric_is_density_independent(monkeypatch):
+    """观景点口径 = "**独立观景点个数** / km"，不能随采样密度变。
+
+    旧口径是"落在观景点 100m 内的**采样点数** / km"，采样越密值越大——实测真实路线上
+    30m→150m 时从 0.270 掉到 0.067（4 倍），根本不是路线的客观属性。这条用例把它钉死：
+    一条 1.1km 的线上放了 2 个观景点，无论步长 30m 还是 300m，都该数出 2 个。
+    """
+    from travel import quality as q
+
+    # COORDS 长约 1.1km（104.0 → 104.01，30°N）；两个观景点分别在起点附近与中点附近
+    sc = _sidecar([
+        {"g": "scenery", "k": "point", "cat": "viewpoint", "n": "观景台A", "c": [104.0005, 30.0]},
+        {"g": "scenery", "k": "point", "cat": "viewpoint", "n": "观景台B", "c": [104.005, 30.0]},
+        # 离路线 0.1° ≈ 11km，远超 100m 阈值 → 不计
+        {"g": "scenery", "k": "point", "cat": "viewpoint", "n": "远处的塔", "c": [104.005, 30.1]},
+    ])
+    got = []
+    for step in (20.0, 30.0, 60.0, 150.0, 300.0):
+        monkeypatch.setattr(q, "_SAMPLE_STEP_M", step)
+        _, detail = score_scenery(COORDS, sc)
+        got.append((step, detail["viewpoint_count"], detail["viewpoint_per_km"]))
+    counts = {c for _s, c, _r in got}
+    assert counts == {2}, f"观景点个数应恒为 2（与步长无关），实得 {got}"
+    # 每 km 密度只差在 total_km 这个采样估算量上（这条测试线只有 1.1km，粗步长下长度估计
+    # 本身就偏一点），真实 89km 路线上 30m↔400m 都是 0.056。这里只要求量级一致。
+    rates = [r for _s, _c, r in got]
+    assert max(rates) / min(rates) < 1.15, f"每 km 密度不该随步长明显变化，实得 {got}"
+
+
 def test_scenery_water_line_raises_water_ratio():
     sc = _sidecar([{"g": "scenery", "k": "line", "cat": "river",
                     "c": [[104.0, 30.0005], [104.01, 30.0005]]}])

@@ -53,6 +53,18 @@ def test_key_roads_merges_adjacent_same_name():
     assert [r["length_m"] for r in roads if r["name"] == "人民南路"] == [2000]  # 两段 1000m 合并
 
 
+def test_key_roads_anchors_at_segment_start():
+    """标注点落在**段起点**（进入这条街的位置），不是段中点。
+
+    "从这里开始走人民南路"读起来才对得上转向；标在中点像"这段路中间有个地名"。
+    人民南路 = 边 0-1 + 1-2 合并 → 起点就是路线起点 NODES[0]；
+    天府大道 = 边 2-3 → 起点是 NODES[2]。
+    """
+    roads = {r["name"]: r for r in key_roads(ROUTE, _road_graph())}
+    assert (roads["人民南路"]["lat"], roads["人民南路"]["lng"]) == (30.0, 100.0)
+    assert (roads["天府大道"]["lat"], roads["天府大道"]["lng"]) == (30.0, 100.02)
+
+
 def test_key_roads_ranks_by_length_times_importance():
     """长度 × 权重：2km 的 tertiary 应压过 0.9km 的 primary。
 

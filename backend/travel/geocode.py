@@ -167,29 +167,65 @@ async def geocode(query: str, city_hint: str | None = None) -> list[dict[str, An
 # 属 §9 允许的匿名外发（IP + 位置，无账号关联）。
 IPAPI_URL = "http://ip-api.com/json/?fields=status,countryCode,city,regionName,lat,lon,query"
 
-# 在线离散高程（匿名无 key、DESIGN §9 边界内）。用 OpenTopoData 的 SRTM90m 全球集。
+# 在线离散高程（匿名无 key、DESIGN §9 边界内）。主源 open-meteo（Cloudflare CDN，
+# 国内实测 ~2s vs OpenTopoData ~7s），OpenTopoData 的 SRTM90m 全球集作兜底。
+# 样例：https://api.open-meteo.com/v1/elevation?latitude=30.5,30.6&longitude=104.0,104.2
 # 样例：https://api.opentopodata.org/v1/srtm90m?locations=30.5,104.0|30.6,104.2
+OPEN_METEO_URL = "https://api.open-meteo.com/v1/elevation"
 OPEN_TOPO_URL = "https://api.opentopodata.org/v1/srtm90m"
+_ELE_CHUNK = 100  # 两源单次批量上限都是 100 点
+
+
+async def _fetch_elevs_open_meteo(client: httpx.AsyncClient, points: list[tuple[float, float]]) -> list[float | None] | None:
+    """open-meteo：latitude/longitude 逗号列表批量；任段失败 → None（整体回退）。"""
+    out: list[float | None] = []
+    for i in range(0, len(points), _ELE_CHUNK):
+        chunk = points[i : i + _ELE_CHUNK]
+        r = await client.get(
+            OPEN_METEO_URL,
+            params={
+                "latitude": ",".join(f"{a:.5f}" for a, _ in chunk),
+                "longitude": ",".join(f"{b:.5f}" for _, b in chunk),
+            },
+            headers={"User-Agent": _USER_AGENT},
+        )
+        r.raise_for_status()
+        elevs = r.json().get("elevation")
+        if not isinstance(elevs, list) or len(elevs) != len(chunk):
+            raise ValueError("open-meteo 响应形状异常")  # 抛出 → 外层统一回退兜底源
+        out.extend(float(e) if e is not None else None for e in elevs)
+    return out
+
+
+async def _fetch_elevs_open_topo(client: httpx.AsyncClient, points: list[tuple[float, float]]) -> list[float | None] | None:
+    """OpenTopoData（SRTM90m）：locations 竖线分隔批量。"""
+    out: list[float | None] = []
+    for i in range(0, len(points), _ELE_CHUNK):
+        chunk = points[i : i + _ELE_CHUNK]
+        locations = "|".join(f"{a:.5f},{b:.5f}" for a, b in chunk)
+        r = await client.get(OPEN_TOPO_URL, params={"locations": locations}, headers={"User-Agent": _USER_AGENT})
+        r.raise_for_status()
+        results = r.json().get("results")
+        if not results or len(results) != len(chunk):
+            return None
+        out.extend(float(row.get("elevation")) if row.get("elevation") is not None else None for row in results)
+    return out
 
 
 async def fetch_elevations(points: list[tuple[float, float]]) -> list[float | None] | None:
     """批量查一组 (lat,lng) 的海拔（米）。匿名无 key。失败/不可达 → None。
 
+    主源 open-meteo，失败回退 OpenTopoData。全部失败 → None。
     Returns: [ele_m] 与输入等长；单个缺失点用 None。
     """
     if not points:
         return None
-    locations = "|".join(f"{a:.5f},{b:.5f}" for a, b in points)
     try:
         async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT_S) as client:
-            r = await client.get(OPEN_TOPO_URL, params={"locations": locations}, headers={"User-Agent": _USER_AGENT})
-            r.raise_for_status()
-        data = r.json()
-        out: list[float | None] = []
-        for row in data.get("results", []):
-            e = row.get("elevation")
-            out.append(float(e) if e is not None else None)
-        return out if out else None
+            try:
+                return await _fetch_elevs_open_meteo(client, points)
+            except Exception:
+                return await _fetch_elevs_open_topo(client, points)
     except Exception:
         return None
 
